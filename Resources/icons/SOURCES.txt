@@ -1,0 +1,4 @@
+codex-mark.svg: the Codex mark (OpenAI trademark), mono SVG from @lobehub/icons-static-svg 1.107.0 (MIT), https://lobehub.com/icons/codex
+codex-mark-outline.svg / codex-menubarTemplate*.png: same mark redrawn as an outline (cloud stroked, inside transparent, >_ filled)
+antigravity-menubarTemplate*.png: trayTemplate.png from Antigravity.app/Contents/Resources/app.asar
+Claude: TrayIconTemplate*.png copied from Claude.app at build time
