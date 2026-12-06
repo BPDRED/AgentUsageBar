@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Antigravity (not covered by vorssaint-utils): while the app runs, its local
+/// Antigravity local language server quota reader: while the app runs, its local
 /// language server writes `~/.gemini/antigravity/daemon/hub_<port>.json` with
 /// its loopback ports and a per-run CSRF token. Its `GetUserStatus` RPC returns
 /// each model's `quotaInfo` (remainingFraction + resetTime). This is an

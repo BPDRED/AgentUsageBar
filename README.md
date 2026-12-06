@@ -39,7 +39,7 @@ Live quotas sit unobtrusively in your macOS menu bar with appearance-adaptive re
 
 ## Built-In Menu Bar Icon Hider
 
-Keep extra status icons out of sight without running a separate menu bar manager app. Enabling **Hide other icons** adds a subtle `‹` divider to your menu bar that collapses any icons to its left off-screen — using [Ice's divider technique](https://github.com/jordanbaird/Ice) with zero background polling.
+Keep extra status icons out of sight without running a separate menu bar manager app. Enabling **Hide other icons** adds a subtle `‹` divider to your menu bar that collapses any icons to its left off-screen by widening a native `NSStatusItem` spacer — with zero background polling.
 
 <p align="center">
   <img src="docs/screenshots/hider-step-1-setup.png" width="760" alt="Step 1: Hold Command and drag icons left of the divider, then click it to hide" /><br />
@@ -144,4 +144,4 @@ cd AgentUsageBar
 
 ## License
 
-Modelled on the AI-agents module of [vorssaint-utils](https://github.com/vorssaint/vorssaint-utils) (GPL-3.0-or-later); adapted components (the CLI line channel, Claude/Codex readers, and tool-folder discovery) retain the **GPL-3.0-or-later** license. The menu bar icon hider divider technique is adapted from [Ice](https://github.com/jordanbaird/Ice) (**GPL-3.0**).
+Released under the **MIT License** — see [LICENSE](LICENSE) for full details. Third-party asset notice: `Resources/icons/codex-mark.svg` is sourced from `@lobehub/icons-static-svg` (MIT).

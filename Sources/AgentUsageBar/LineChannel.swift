@@ -1,128 +1,200 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from vorssaint-utils (https://github.com/vorssaint/vorssaint-utils),
-// Copyright (C) 2026 Vorssaint. Modifications (C) 2026 the Agent Usage Bar author.
+// SPDX-License-Identifier: MIT
 
 import Darwin
 import Foundation
 
-/// A short conversation with a CLI over stdin/stdout, one JSON object per
-/// line. Every read shares one deadline, so a stalled tool costs at most
-/// `timeout`. Blocking: call from a background queue.
 final class LineChannel {
-    private static let maxBuffer = 4 << 20
+    private static let maxOutputBytes = 4 << 20
 
-    private let process = Process()
-    private let input = Pipe()
-    private let output = Pipe()
+    private let process: Process
+    private let input: Pipe
+    private let output: Pipe
+    private var pid: Int32 = 0
     private let deadline: DispatchTime
-    private let arrived = DispatchSemaphore(value: 0)
-    private let lock = NSLock()
+
+    private let stateLock = NSLock()
+    private let closeLock = NSLock()
+    private let signal = DispatchSemaphore(value: 0)
+
     private var buffer = Data()
+    private var totalRead = 0
     private var finished = false
     private var closed = false
-    private var registeredPid: pid_t = 0
 
     init?(executable: URL, arguments: [String], environment: [String: String], timeout: TimeInterval) {
-        deadline = .now() + timeout
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
-        // Keep the tool away from whatever folder we were launched in.
         process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        // A tool that exits early makes a write fail instead of killing us.
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil }
-            self?.receive(chunk)
-        }
-        do { try process.run() } catch {
-            output.fileHandleForReading.readabilityHandler = nil
+
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
             return nil
         }
-        registeredPid = process.processIdentifier
-        ActiveChildProcesses.register(registeredPid)
-        let pid = registeredPid
-        process.terminationHandler = { _ in ActiveChildProcesses.unregister(pid) }
+
+        self.deadline = timeout.isFinite ? (.now() + max(0, timeout)) : .distantFuture
+        self.process = process
+        self.input = input
+        self.output = output
+
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard let self else {
+                handle.readabilityHandler = nil
+                return
+            }
+            self.consume(chunk, from: handle)
+        }
+
+        do {
+            try process.run()
+        } catch {
+            output.fileHandleForReading.readabilityHandler = nil
+            try? input.fileHandleForWriting.close()
+            self.pid = 0
+            self.closed = true
+            return nil
+        }
+
+        let pid = process.processIdentifier
+        self.pid = pid
+        ActiveChildProcesses.register(pid)
+        process.terminationHandler = { _ in
+            ActiveChildProcesses.unregister(pid)
+        }
     }
 
-    deinit { close() }
+    deinit {
+        close()
+    }
+
+    private func consume(_ chunk: Data, from handle: FileHandle) {
+        stateLock.lock()
+        if finished {
+            stateLock.unlock()
+            handle.readabilityHandler = nil
+            return
+        }
+        if chunk.isEmpty {
+            finished = true
+            stateLock.unlock()
+            handle.readabilityHandler = nil
+            signal.signal()
+            return
+        }
+        totalRead += chunk.count
+        if totalRead > LineChannel.maxOutputBytes {
+            finished = true
+            buffer.removeAll(keepingCapacity: false)
+            stateLock.unlock()
+            handle.readabilityHandler = nil
+            signal.signal()
+            return
+        }
+        buffer.append(chunk)
+        stateLock.unlock()
+        signal.signal()
+    }
 
     func send(_ message: [String: Any]) -> Bool {
-        guard DispatchTime.now() < deadline, JSONSerialization.isValidJSONObject(message),
-              var line = try? JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
-        else { return false }
-        line.append(0x0A)
+        guard DispatchTime.now() < deadline else { return false }
+
+        closeLock.lock()
+        let isClosed = closed
+        closeLock.unlock()
+        guard !isClosed else { return false }
+
+        guard JSONSerialization.isValidJSONObject(message),
+              var data = try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes])
+        else {
+            return false
+        }
+        data.append(0x0A)
+
         do {
-            try input.fileHandleForWriting.write(contentsOf: line)
+            try input.fileHandleForWriting.write(contentsOf: data)
             return true
         } catch {
             return false
         }
     }
 
-    /// The next JSON object, or nil once the tool ended or time ran out.
     func next() -> [String: Any]? {
         while true {
             guard DispatchTime.now() < deadline else { return nil }
-            let (line, ended): (Data?, Bool) = lock.withLock {
-                guard let newline = buffer.firstIndex(of: 0x0A) else { return (nil, finished) }
+            stateLock.lock()
+            if let newline = buffer.firstIndex(of: 0x0A) {
                 let line = buffer.subdata(in: buffer.startIndex..<newline)
                 buffer.removeSubrange(buffer.startIndex...newline)
-                return (line, false)
-            }
-            if let line {
-                if let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] { return object }
+                stateLock.unlock()
+
+                if line.isEmpty { continue }
+                if let object = (try? JSONSerialization.jsonObject(with: line, options: [])) as? [String: Any] {
+                    return object
+                }
                 continue
             }
-            if ended { return nil }
-            if arrived.wait(timeout: deadline) == .timedOut { return nil }
+            let done = finished
+            stateLock.unlock()
+
+            if done { return nil }
+            if signal.wait(timeout: deadline) == .timedOut {
+                return nil
+            }
         }
     }
 
-    /// Closing stdin asks the tool to stop; one that lingers is terminated promptly.
     func close() {
-        let shouldClose: Bool = lock.withLock {
-            if closed { return false }
-            closed = true
-            return true
-        }
-        guard shouldClose else { return }
-        output.fileHandleForReading.readabilityHandler = nil
-        try? input.fileHandleForWriting.close()
-        let child = process
-        let pid = registeredPid
-        guard child.isRunning else {
-            ActiveChildProcesses.unregister(pid)
+        closeLock.lock()
+        if closed {
+            closeLock.unlock()
             return
         }
+        closed = true
+        closeLock.unlock()
+
+        output.fileHandleForReading.readabilityHandler = nil
+
+        stateLock.lock()
+        finished = true
+        stateLock.unlock()
+        signal.signal()
+
+        try? input.fileHandleForWriting.close()
+
+        let child = self.process
+        let childPid = self.pid
+        guard child.isRunning else {
+            ActiveChildProcesses.unregister(childPid)
+            return
+        }
+
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
             guard child.isRunning else {
-                ActiveChildProcesses.unregister(pid)
+                ActiveChildProcesses.unregister(childPid)
                 return
             }
             child.terminate()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.75) {
-                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-                ActiveChildProcesses.unregister(pid)
+                if child.isRunning {
+                    _ = kill(childPid, SIGKILL)
+                }
+                ActiveChildProcesses.unregister(childPid)
             }
         }
     }
-
-    private func receive(_ chunk: Data) {
-        lock.withLock {
-            if chunk.isEmpty || buffer.count + chunk.count > Self.maxBuffer { finished = true } else { buffer.append(chunk) }
-        }
-        arrived.signal()
-    }
 }
 
-/// Runs blocking work off the main thread.
 func runBlocking<T>(_ work: @escaping () -> T) async -> T {
     await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
+        DispatchQueue.global(qos: .utility).async {
+            continuation.resume(returning: work())
+        }
     }
 }

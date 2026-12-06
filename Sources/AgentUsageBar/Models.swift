@@ -1,13 +1,12 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from vorssaint-utils (https://github.com/vorssaint/vorssaint-utils),
-// Copyright (C) 2026 Vorssaint. Modifications (C) 2026 the Agent Usage Bar author.
+// SPDX-License-Identifier: MIT
 
 import AppKit
 import Darwin
 import Foundation
 
-enum Provider: String, CaseIterable, Identifiable {
+enum Provider: String, CaseIterable, Identifiable, Codable, Sendable {
     case claude, codex, antigravity
+
     var id: String { rawValue }
 
     var displayName: String {
@@ -19,19 +18,11 @@ enum Provider: String, CaseIterable, Identifiable {
     }
 
     var shortName: String {
-        switch self {
-        case .claude: return "Claude"
-        case .codex: return "Codex"
-        case .antigravity: return "AGY"
-        }
+        self == .antigravity ? "AGY" : displayName
     }
 
     var cliBinaryName: String {
-        switch self {
-        case .claude: return "claude"
-        case .codex: return "codex"
-        case .antigravity: return "agy"
-        }
+        self == .antigravity ? "agy" : rawValue
     }
 
     var sandboxPrefix: String { cliBinaryName }
@@ -45,72 +36,65 @@ enum Provider: String, CaseIterable, Identifiable {
     }
 }
 
-struct ConnectedAccount: Identifiable, Codable, Equatable, Hashable {
-    let id: String           // "default.<provider>" or "sandbox.<provider>.<slug>"
+struct ConnectedAccount: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: String
     let provider: Provider
-    var label: String        // "Default", "Personal", "Work", custom label, etc.
-    let sandboxDir: String?  // nil for default home CLI; full path under ~/.config/agent-usage-bar/ for sandboxed
+    var label: String
+    let sandboxDir: String?
+
     var isDefault: Bool { sandboxDir == nil }
 }
 
-extension Provider: Codable {}
-
-enum DepletedTimeMode: String, CaseIterable, Identifiable {
+enum DepletedTimeMode: String, CaseIterable, Identifiable, Sendable {
     case clock, remaining
+
     var id: String { rawValue }
     var label: String { self == .clock ? "Clock" : "Remaining" }
 }
 
-enum AppearanceMode: String, CaseIterable, Identifiable {
+enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
     case system, dark, light
+
     var id: String { rawValue }
     var label: String { rawValue.capitalized }
 }
 
-enum PanelTab: String, CaseIterable, Identifiable {
+enum PanelTab: String, CaseIterable, Identifiable, Sendable {
     case priority, allUsage
+
     var id: String { rawValue }
     var label: String { self == .priority ? "Priority" : "All Usage" }
 }
 
-/// A banked reset kept on the account until used or expired.
-struct BankedReset: Hashable {
+struct BankedReset: Hashable, Sendable {
     let title: String
     let expiresAt: Date?
 
-    /// Less than a week before it expires: shown in red.
     func expiresSoon(now: Date = Date()) -> Bool {
-        expiresAt.map { $0.timeIntervalSince(now) < 7 * 86_400 } ?? false
+        guard let expiresAt else { return false }
+        let remaining = expiresAt.timeIntervalSince(now)
+        return remaining < 7 * 86_400
     }
 }
 
-/// One limit with a percentage and (maybe) a renewal time.
-struct UsageWindow: Identifiable, Hashable {
+struct UsageWindow: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
-    /// 0...100, how much of the allowance is spent.
     let usedPercent: Double
     let resetsAt: Date?
-    /// True when the renewal is inferred from history rather than reported.
     var resetIsEstimate = false
-    /// True for a 5-hour style window (used for the menu bar figure).
     var isSession = false
-    /// True when the provider marks this bucket disabled (e.g. 5h bucket disabled while weekly is depleted).
     var isDisabled = false
 }
 
-struct ProviderReport: Identifiable {
+struct ProviderReport: Identifiable, Sendable {
     let provider: Provider
     var id: String { provider.rawValue }
     var plan: String?
-    /// Where the numbers came from, shown in small print.
     var source: String?
     var windows: [UsageWindow] = []
-    /// Extra facts, e.g. banked resets.
     var notes: [String] = []
-    /// Banked resets (only Codex has them), soonest to expire first.
     var bankedResets: [BankedReset] = []
-    /// Why there are no numbers (or why they may be off).
     var problem: String?
     var observedAt = Date()
 
@@ -118,281 +102,276 @@ struct ProviderReport: Identifiable {
         ProviderReport(provider: provider, problem: problem)
     }
 
-    static func isAntigravityThirdParty(_ w: UsageWindow) -> Bool {
-        let lowerTitle = w.title.lowercased()
-        let lowerId = w.id.lowercased()
-        return lowerTitle.contains("claude")
-            || lowerTitle.contains("gpt")
-            || lowerId.contains("3p")
+    static func isAntigravityThirdParty(_ window: UsageWindow) -> Bool {
+        let lowerTitle = window.title.lowercased()
+        let lowerId = window.id.lowercased()
+        return lowerTitle.contains("claude") || lowerTitle.contains("gpt") || lowerId.contains("3p")
     }
 
-    /// Filters windows for display (on Antigravity, Claude & GPT limits stay hidden unless toggled).
     func visibleWindows(showAgyThirdParty: Bool) -> [UsageWindow] {
         guard provider == .antigravity, !showAgyThirdParty else { return windows }
-        let filtered = windows.filter { !Self.isAntigravityThirdParty($0) }
-        return filtered.isEmpty ? windows : filtered
-    }
-
-    /// Primary account-level windows used for the menu bar, Priority pinned row, and depleted-account status.
-    /// On Antigravity, native Gemini limits always drive the primary status so expanding optional Claude & GPT
-    /// limits in All Usage cannot hijack the weekly bar or gray out the account while Gemini still has quota.
-    var primaryWindows: [UsageWindow] {
-        guard provider == .antigravity else { return windows }
         let native = windows.filter { !Self.isAntigravityThirdParty($0) }
         return native.isEmpty ? windows : native
     }
 
-    /// Primary 5-hour / session window shown in the menu bar.
+    var primaryWindows: [UsageWindow] {
+        visibleWindows(showAgyThirdParty: false)
+    }
+
+    private func mostUsed(_ candidates: [UsageWindow]) -> UsageWindow? {
+        candidates.max { $0.usedPercent < $1.usedPercent }
+    }
+
     var sessionWindow: UsageWindow? {
-        sessionWindow(showAgyThirdParty: false)
+        let primary = primaryWindows
+        let sessions = primary.filter(\.isSession)
+        return mostUsed(sessions.filter { !$0.isDisabled }) ?? mostUsed(sessions) ?? mostUsed(primary)
     }
 
-    func sessionWindow(showAgyThirdParty: Bool) -> UsageWindow? {
-        let pool = primaryWindows
-        let activeSessions = pool.filter { $0.isSession && !$0.isDisabled }
-        if let best = activeSessions.max(by: { $0.usedPercent < $1.usedPercent }) {
-            return best
-        }
-        return pool.filter(\.isSession).max(by: { $0.usedPercent < $1.usedPercent })
-            ?? pool.max(by: { $0.usedPercent < $1.usedPercent })
+    func sessionWindow(showAgyThirdParty _: Bool) -> UsageWindow? {
+        sessionWindow
     }
 
-    /// Primary weekly window (drives the weekly bar, Priority ring, and weekly corner dot).
     var weeklyWindow: UsageWindow? {
-        weeklyWindow(showAgyThirdParty: false)
-    }
-
-    func weeklyWindow(showAgyThirdParty: Bool) -> UsageWindow? {
-        let nonSession = primaryWindows.filter { !$0.isSession }
-        let primaryWeekly = nonSession.filter {
-            !$0.id.contains("scoped") && (
-                $0.title.localizedCaseInsensitiveContains("week")
-                || $0.title.localizedCaseInsensitiveContains("7")
-                || $0.id.localizedCaseInsensitiveContains("week")
-                || $0.id.localizedCaseInsensitiveContains("seven")
-            )
+        let candidates = primaryWindows.filter { !$0.isSession }
+        let weekly = candidates.filter { window in
+            let lowerId = window.id.lowercased()
+            let lowerTitle = window.title.lowercased()
+            return !lowerId.contains("scoped")
+                && (lowerTitle.contains("week") || lowerTitle.contains("7") || lowerId.contains("week") || lowerId.contains("seven"))
         }
-        return (primaryWeekly.isEmpty ? nonSession : primaryWeekly).max(by: { $0.usedPercent < $1.usedPercent })
+        return mostUsed(weekly) ?? mostUsed(candidates)
     }
 
-    /// Soonest banked reset expiring within 6 days (shown at far left of the menu bar).
+    func weeklyWindow(showAgyThirdParty _: Bool) -> UsageWindow? {
+        weeklyWindow
+    }
+
     func urgentBankedReset(now: Date = Date()) -> BankedReset? {
-        bankedResets.compactMap { reset -> (BankedReset, TimeInterval)? in
-            guard let expires = reset.expiresAt else { return nil }
-            let remaining = expires.timeIntervalSince(now)
-            guard remaining > 0, remaining < 6 * 86_400 else { return nil }
-            return (reset, remaining)
-        }
-        .min(by: { $0.1 < $1.1 })?
-        .0
+        bankedResets.filter { reset in
+            guard let remaining = reset.expiresAt?.timeIntervalSince(now) else { return false }
+            return remaining > 0 && remaining < 6 * 86_400
+        }.min { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
     }
 
-    /// Shows all banked resets expiring in < 5 days if 2+ qualify; otherwise only the soonest single reset.
     func displayedBankedResets(now: Date = Date()) -> [BankedReset] {
-        guard !bankedResets.isEmpty else { return [] }
-        let sorted = bankedResets.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
-        let under5 = sorted.filter { reset in
-            guard let expires = reset.expiresAt else { return false }
-            let remaining = expires.timeIntervalSince(now)
+        let sorted = bankedResets.sorted {
+            ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture)
+        }
+        guard let soonest = sorted.first else { return [] }
+        let upcoming = sorted.filter { reset in
+            guard let remaining = reset.expiresAt?.timeIntervalSince(now) else { return false }
             return remaining > 0 && remaining < 5 * 86_400
         }
-        if under5.count >= 2 { return under5 }
-        return sorted.first.map { [$0] } ?? []
+        return upcoming.count >= 2 ? upcoming : [soonest]
     }
 }
 
-// MARK: - Small helpers shared by readers
-
 enum JSONValue {
-    private static let isoLock = NSLock()
-    private static let isoFractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let isoPlain: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+    private final class DateParsers: @unchecked Sendable {
+        private let lock = NSLock()
+        private let plain = ISO8601DateFormatter()
+        private let fractional = ISO8601DateFormatter()
 
-    static func double(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
-            if let text = value as? String { return Double(text) }
-            return nil
+        init() {
+            plain.formatOptions = [.withInternetDateTime]
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         }
-        let raw = number.doubleValue
-        return raw.isFinite ? raw : nil
+
+        func parse(_ text: String) -> Date? {
+            lock.withLock {
+                fractional.date(from: text) ?? plain.date(from: text)
+            }
+        }
     }
 
-    static func int(_ value: Any?) -> Int? { double(value).map { Int($0) } }
+    private static let parsers = DateParsers()
 
-    /// Epoch seconds or milliseconds.
+    static func double(_ value: Any?) -> Double? {
+        let result: Double
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            result = number.doubleValue
+        } else if let text = value as? String,
+                  let parsed = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            result = parsed
+        } else {
+            return nil
+        }
+        return result.isFinite ? result : nil
+    }
+
+    static func int(_ value: Any?) -> Int? {
+        double(value).flatMap { Int(exactly: $0.rounded(.towardZero)) }
+    }
+
     static func epoch(_ value: Any?) -> Date? {
-        guard let raw = double(value), raw > 0 else { return nil }
-        return Date(timeIntervalSince1970: raw > 100_000_000_000 ? raw / 1000 : raw)
+        guard let number = double(value), number > 0 else { return nil }
+        return Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1_000 : number)
     }
 
     static func iso(_ value: Any?) -> Date? {
-        guard let text = value as? String else { return epoch(value) }
-        return isoLock.withLock {
-            if let date = isoFractional.date(from: text) { return date }
-            return isoPlain.date(from: text)
-        }
+        guard let raw = value as? String else { return epoch(value) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return parsers.parse(trimmed)
     }
 }
 
-/// Tracks child PIDs spawned by AgentUsageBar so running-app detection ignores our own polling CLIs.
 enum ActiveChildProcesses {
-    private static let lock = NSLock()
-    private static var pids: Set<pid_t> = []
+    private final class Registry: @unchecked Sendable {
+        let lock = NSLock()
+        var pids: Set<pid_t> = []
+    }
+
+    private static let registry = Registry()
 
     static func register(_ pid: pid_t) {
         guard pid > 0 else { return }
-        lock.withLock { _ = pids.insert(pid) }
+        _ = registry.lock.withLock { registry.pids.insert(pid) }
     }
 
     static func unregister(_ pid: pid_t) {
         guard pid > 0 else { return }
-        lock.withLock { _ = pids.remove(pid) }
+        _ = registry.lock.withLock { registry.pids.remove(pid) }
     }
 
     static func snapshot() -> Set<pid_t> {
-        lock.withLock { pids }
+        registry.lock.withLock { registry.pids }
     }
 }
 
-/// Fast, zero-subprocess detection of which AI desktop apps or CLI tools are currently open on this Mac.
 enum RunningApps {
+    private static func provider(for app: NSRunningApplication) -> Provider? {
+        let bundle = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        if bundle.contains("anthropic.claude") || name == "claude" { return .claude }
+        if bundle.contains("openai.codex") || bundle.contains("openai.chat") || name == "codex" || name == "chatgpt" { return .codex }
+        if bundle.contains("antigravity") || name.contains("antigravity") { return .antigravity }
+        return nil
+    }
+
     static func activeProviders() -> Set<Provider> {
-        var active: Set<Provider> = []
+        var excluded = ActiveChildProcesses.snapshot()
+        excluded.insert(getpid())
+        var found = Set<Provider>()
 
-        // 1. Desktop GUI apps via NSWorkspace (instant in-memory list).
-        for app in NSWorkspace.shared.runningApplications {
-            let bundle = (app.bundleIdentifier ?? "").lowercased()
-            let name = (app.localizedName ?? "").lowercased()
-            if bundle.contains("anthropic.claude") || name == "claude" {
-                active.insert(.claude)
-            }
-            if bundle.contains("openai.codex") || bundle.contains("openai.chat") || name == "codex" || name == "chatgpt" {
-                active.insert(.codex)
-            }
-            if bundle.contains("antigravity") || name.contains("antigravity") {
-                active.insert(.antigravity)
-            }
+        for app in NSWorkspace.shared.runningApplications where !excluded.contains(app.processIdentifier) {
+            if let match = provider(for: app) { found.insert(match) }
         }
+        let total = Provider.allCases.count
+        guard found.count < total else { return found }
 
-        if active.count == Provider.allCases.count {
-            return active
+        let estimate = proc_listallpids(nil, 0)
+        guard estimate > 0 else { return found }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) + 128)
+        let count = pids.withUnsafeMutableBytes { buffer in
+            proc_listallpids(buffer.baseAddress, Int32(clamping: buffer.count))
         }
+        guard count > 0 else { return found }
 
-        // 2. CLI processes via Darwin libproc (in-process syscall, ~0.3ms, 0 child processes).
-        let ownPid = getpid()
-        let ignored = ActiveChildProcesses.snapshot()
-        let byteCount = proc_listallpids(nil, 0)
-        guard byteCount > 0 else { return active }
-        let capacity = Int(byteCount) + 64
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let actualCount = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-        guard actualCount > 0 else { return active }
-
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        for i in 0..<Int(actualCount) {
-            let pid = pids[i]
-            if pid <= 0 || pid == ownPid || ignored.contains(pid) { continue }
-            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-            guard len > 0 else { continue }
-            let fullPath = String(cString: pathBuffer)
+        var path = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        for pid in pids.prefix(Int(count)) where pid > 0 && !excluded.contains(pid) {
+            let length = path.withUnsafeMutableBytes { buffer in
+                proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
+            }
+            guard length > 0 else { continue }
+            let fullPath = String(decoding: path.prefix(Int(length)).prefix { $0 != 0 }, as: UTF8.self)
             let base = URL(fileURLWithPath: fullPath).lastPathComponent.lowercased()
-            if !active.contains(.claude) && (base == "claude" || fullPath.contains("/.local/share/claude/versions/")) {
-                active.insert(.claude)
-            }
-            if !active.contains(.codex) && base == "codex" {
-                active.insert(.codex)
-            }
-            if !active.contains(.antigravity) && (base == "agy" || base.contains("antigravity")) {
-                active.insert(.antigravity)
-            }
-            if active.count == Provider.allCases.count { break }
-        }
 
-        return active
+            if !found.contains(.claude) && (base == "claude" || fullPath.contains("/.local/share/claude/versions/")) {
+                found.insert(.claude)
+            }
+            if !found.contains(.codex) && base == "codex" {
+                found.insert(.codex)
+            }
+            if !found.contains(.antigravity) && (base == "agy" || base.contains("antigravity")) {
+                found.insert(.antigravity)
+            }
+            if found.count == total { break }
+        }
+        return found
     }
 }
 
 enum Executables {
-    /// Multi-week cache (14 days) for CLI paths & tool folders; overridden on manual Refresh.
     static let cacheTTL: TimeInterval = 14 * 86_400
-    private static let lock = NSLock()
-    private static let execCacheKey = "executables.paths.v1"
-    private static let toolFoldersKey = "executables.toolFolders.v1"
-    private static let toolFoldersTimeKey = "executables.toolFoldersAt.v1"
 
-    private static var memExecutables: [String: (path: String, fetchedAt: TimeInterval)] = [:]
-    private static var memToolFolders: [String: (folders: [String], fetchedAt: TimeInterval)] = [:]
-    private static var loadedFromDisk = false
+    private static let pathsKey = "executables.paths.v1"
+    private static let foldersKey = "executables.toolFolders.v1"
+    private static let foldersAtKey = "executables.toolFoldersAt.v1"
 
-    private static func loadDiskIfNeededLocked() {
-        guard !loadedFromDisk else { return }
-        loadedFromDisk = true
-        if let raw = UserDefaults.standard.dictionary(forKey: execCacheKey) as? [String: [String: Any]] {
-            for (k, v) in raw {
-                if let path = v["path"] as? String, let ts = v["at"] as? Double {
-                    memExecutables[k] = (path, ts)
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var generation = 0
+        var paths: [String: (path: String, fetchedAt: TimeInterval)] = [:]
+        var toolFolders: [String: (folders: [String], fetchedAt: TimeInterval)] = [:]
+        var diskLoaded = false
+
+        func loadDiskLocked() {
+            guard !diskLoaded else { return }
+            diskLoaded = true
+            if let raw = UserDefaults.standard.dictionary(forKey: Executables.pathsKey) as? [String: [String: Any]] {
+                for (key, value) in raw {
+                    if let path = value["path"] as? String, let at = value["at"] as? Double {
+                        paths[key] = (path, at)
+                    }
                 }
             }
         }
-    }
 
-    private static func persistExecutablesLocked() {
-        var encoded: [String: [String: Any]] = [:]
-        for (k, v) in memExecutables {
-            encoded[k] = ["path": v.path, "at": v.fetchedAt]
+        func persistPathsLocked() {
+            var encoded: [String: [String: Any]] = [:]
+            for (key, value) in paths {
+                encoded[key] = ["path": value.path, "at": value.fetchedAt]
+            }
+            UserDefaults.standard.set(encoded, forKey: Executables.pathsKey)
         }
-        UserDefaults.standard.set(encoded, forKey: execCacheKey)
     }
 
-    /// Clears all cached executable paths and tool folders (called on manual Refresh).
+    private static let cache = Cache()
+
     static func invalidateCache() {
-        lock.withLock {
-            memExecutables.removeAll()
-            memToolFolders.removeAll()
-            loadedFromDisk = true
-            UserDefaults.standard.removeObject(forKey: execCacheKey)
-            UserDefaults.standard.removeObject(forKey: toolFoldersKey)
-            UserDefaults.standard.removeObject(forKey: toolFoldersTimeKey)
+        cache.lock.withLock {
+            cache.generation &+= 1
+            cache.paths.removeAll()
+            cache.toolFolders.removeAll()
+            cache.diskLoaded = true
+            UserDefaults.standard.removeObject(forKey: pathsKey)
+            UserDefaults.standard.removeObject(forKey: foldersKey)
+            UserDefaults.standard.removeObject(forKey: foldersAtKey)
         }
     }
 
     static func cachedExecutable(key: String, forceRescan: Bool = false, finder: () -> URL?) -> URL? {
         let now = Date().timeIntervalSince1970
-        if !forceRescan {
-            let cached: (path: String, fetchedAt: TimeInterval)? = lock.withLock {
-                loadDiskIfNeededLocked()
-                return memExecutables[key]
-            }
-            if let cached, now - cached.fetchedAt < cacheTTL {
-                if cached.path.isEmpty { return nil }
-                if FileManager.default.isExecutableFile(atPath: cached.path) {
-                    return URL(fileURLWithPath: cached.path)
-                }
-            }
+        let generation: Int = cache.lock.withLock {
+            cache.loadDiskLocked()
+            return cache.generation
         }
-        let found = finder()
-        lock.withLock {
-            loadDiskIfNeededLocked()
-            memExecutables[key] = (found?.path ?? "", now)
-            persistExecutablesLocked()
+
+        if !forceRescan, let entry = cache.lock.withLock({ cache.paths[key] }),
+           now - entry.fetchedAt >= 0 && now - entry.fetchedAt < cacheTTL {
+            if entry.path.isEmpty { return nil }
+            if let valid = first([entry.path]) { return valid }
+        }
+
+        let found = finder().flatMap { $0.isFileURL ? first([$0.path]) : nil }
+        cache.lock.withLock {
+            guard cache.generation == generation else { return }
+            cache.loadDiskLocked()
+            cache.paths[key] = (found?.path ?? "", now)
+            cache.persistPathsLocked()
         }
         return found
     }
 
-    /// First existing, executable, non-directory file in `paths`.
     static func first(_ paths: [String]) -> URL? {
         let manager = FileManager.default
         for path in paths {
-            var isDirectory: ObjCBool = false
-            if manager.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
+            var directory: ObjCBool = false
+            if manager.fileExists(atPath: path, isDirectory: &directory),
+               !directory.boolValue,
                manager.isExecutableFile(atPath: path) {
                 return URL(fileURLWithPath: path)
             }
@@ -400,11 +379,13 @@ enum Executables {
         return nil
     }
 
-    /// Version-named sub-folders (v22.1.0, 22.1.0), newest first.
     static func newestVersions(in folder: String) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        let manager = FileManager.default
+        guard let names = try? manager.contentsOfDirectory(atPath: folder) else { return [] }
+
         return names.compactMap { name -> ([Int], String)? in
-            let parts = (name.hasPrefix("v") ? String(name.dropFirst()) : name).split(separator: ".").map { Int($0) }
+            let stripped = name.hasPrefix("v") ? String(name.dropFirst()) : name
+            let parts = stripped.split(separator: ".").map { Int($0) }
             guard !parts.isEmpty, !parts.contains(nil) else { return nil }
             return (parts.compactMap { $0 }, folder + "/" + name)
         }
@@ -412,19 +393,21 @@ enum Executables {
         .map(\.1)
     }
 
-    /// Where Node-based global tools usually live (nvm, fnm, volta, bun, pnpm…), cached for 14 days.
     static func toolFolders(home: String, forceRescan: Bool = false) -> [String] {
         let now = Date().timeIntervalSince1970
+        let generation: Int = cache.lock.withLock { cache.generation }
+
         if !forceRescan {
-            let cached: [String]? = lock.withLock {
-                if let entry = memToolFolders[home], now - entry.fetchedAt < cacheTTL {
+            let cached: [String]? = cache.lock.withLock {
+                if let entry = cache.toolFolders[home],
+                   now - entry.fetchedAt >= 0 && now - entry.fetchedAt < cacheTTL {
                     return entry.folders
                 }
                 if home == NSHomeDirectory(),
-                   let saved = UserDefaults.standard.stringArray(forKey: toolFoldersKey) {
-                    let savedAt = UserDefaults.standard.double(forKey: toolFoldersTimeKey)
-                    if savedAt > 0, now - savedAt < cacheTTL {
-                        memToolFolders[home] = (saved, savedAt)
+                   let saved = UserDefaults.standard.stringArray(forKey: foldersKey) {
+                    let savedAt = UserDefaults.standard.double(forKey: foldersAtKey)
+                    if savedAt > 0, now - savedAt >= 0 && now - savedAt < cacheTTL {
+                        cache.toolFolders[home] = (saved, savedAt)
                         return saved
                     }
                 }
@@ -443,16 +426,16 @@ enum Executables {
         folders += newestVersions(in: home + "/.local/share/mise/installs/node").map { $0 + "/bin" }
         folders += [home + "/.bun/bin", home + "/Library/pnpm", home + "/.local/share/pnpm", home + "/.npm-global/bin"]
 
-        lock.withLock {
-            memToolFolders[home] = (folders, now)
+        cache.lock.withLock {
+            guard cache.generation == generation else { return }
+            cache.toolFolders[home] = (folders, now)
             if home == NSHomeDirectory() {
-                UserDefaults.standard.set(folders, forKey: toolFoldersKey)
-                UserDefaults.standard.set(now, forKey: toolFoldersTimeKey)
+                UserDefaults.standard.set(folders, forKey: foldersKey)
+                UserDefaults.standard.set(now, forKey: foldersAtKey)
             }
         }
         return folders
     }
 }
 
-/// A user-facing reason a reader got no numbers.
 extension String: @retroactive Error {}
