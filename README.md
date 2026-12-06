@@ -1,85 +1,122 @@
 <p align="center">
-  <img src="Resources/icons/app-icon.svg" width="76" alt="Agent Usage Bar icon" />
+  <img src="Resources/icons/app-icon.svg" width="84" alt="Agent Usage Bar icon" />
 </p>
 
 <h1 align="center">Agent Usage Bar</h1>
 
 <p align="center">
-  A lightweight native macOS menu bar tracker for <strong>Claude</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong> — live 5-hour &amp; weekly quotas, banked reset tracking, multi-account support, and a built-in menu bar icon hider with virtually zero idle overhead.
+  Native macOS menu bar tracker for <strong>Claude</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong> — live 5-hour &amp; weekly quotas, multi-account support, daily banked-reset ledger, smart running-app polling, and a built-in zero-permission menu bar icon hider.
+</p>
+
+<p align="center">
+  <code>macOS 14+</code> &nbsp;·&nbsp; <code>SwiftUI &amp; AppKit</code> &nbsp;·&nbsp; <code>0.0% Idle CPU</code> &nbsp;·&nbsp; <code>~18 MB RAM</code> &nbsp;·&nbsp; <code>100% Local</code> &nbsp;·&nbsp; <code>Zero Permissions</code>
+</p>
+
+<p align="center">
+  <a href="#glanceable-menu-bar">Menu Bar</a> ·
+  <a href="#built-in-menu-bar-icon-hider">Icon Hider</a> ·
+  <a href="#panel-views--features">Panel Views</a> ·
+  <a href="#performance--resource-usage">Performance</a> ·
+  <a href="#privacy--security">Privacy</a> ·
+  <a href="#requirements--install">Install</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/demo-panel-walkthrough.gif" width="420" alt="Agent Usage Bar panel walkthrough" />
 </p>
 
 ---
 
-## Screenshots
+## Glanceable Menu Bar
 
-### Menu Bar
+Live quotas sit unobtrusively in your macOS menu bar with appearance-adaptive rendering across light and dark bars. Corner dots warn when a 5-hour window is winding down, red indicators flag quotas under 30% or banked resets expiring within 6 days, and depleted slots swap cleanly to their exact reset time.
 
-| Dark Menu Bar | Light Menu Bar |
-|---|---|
-| ![Dark menu bar](docs/screenshots/menubar-dark.png) | ![Light menu bar](docs/screenshots/menubar-light.png) |
+<p align="center">
+  <img src="docs/screenshots/demo-menubar-states.gif" width="760" alt="Menu bar states demo" />
+</p>
 
-### Panel Views
-
-| Priority View | All Usage View |
-|---|---|
-| ![Priority view](docs/screenshots/panel-priority.png) | ![All Usage view](docs/screenshots/panel-all-usage.png) |
+<details>
+  <summary><strong>Full Menu Bar Anatomy &amp; Legend (Light / Dark, Hour Dots, Progress Bars &amp; Warnings)</strong></summary>
+  <br />
+  <p align="center">
+    <img src="docs/screenshots/menubar-guide.png" width="760" alt="Menu bar anatomy guide" />
+  </p>
+</details>
 
 ---
 
-## Features
+## Built-In Menu Bar Icon Hider
 
-- **Live 5-Hour & Weekly Quotas** — Tracks remaining percentage, progress bars, exact reset countdowns, and per-model buckets across **Claude**, **Codex**, and **Antigravity** (native Gemini limits with optional collapsible Claude & GPT limits).
-- **Priority & All Usage Views** — Pin key accounts to the compact **Priority** dashboard with weekly progress rings and drag-to-reorder handles, or inspect every account and quota window in **All Usage**.
-- **Multi-Account Support** — Add, label, reorder, hide/show, or pin multiple accounts per provider using separate local config directories, with per-account auto-start toggles.
-- **Banked Reset Tracking with Daily Local Ledger** — Records banked limit resets locally in `~/Library/Application Support/AgentUsageBar/resets-log.json`, computing expiration countdowns locally and reconciling remotely at most once per day (or when you trigger a manual refresh). Expiring resets under 7 days highlight in red.
-- **Smart Running-App-Aware Polling** — Detects open AI desktop apps and active CLI processes with zero subprocess overhead, polling running providers at your chosen interval while throttling closed ones to 15 minutes with per-account failure backoff and instant `⌘R` manual refresh.
-- **Auto-Start for 5-Hour Windows** — Optionally starts the next 5-hour window automatically as soon as one opens using each agent's own CLI, with duplicate-send guards, wake handling, failure cooldowns, and a `--test-autostart` dry-run mode.
-- **Built-In Menu Bar Icon Hider** — Uses the `‹` divider technique: `⌘`-drag icons left of the divider and click it to collapse them off-screen; right-click or `⌥`-click the usage bar (or press the `›` button) to reveal them again. No polling, and no Accessibility or Screen Recording permissions required.
+Keep extra status icons out of sight without running a separate menu bar manager app. Enabling **Hide other icons** adds a subtle `‹` divider to your menu bar that collapses any icons to its left off-screen — using [Ice's divider technique](https://github.com/jordanbaird/Ice) with zero background polling.
+
+<p align="center">
+  <img src="docs/screenshots/demo-menubar-hider.gif" width="760" alt="Built-in menu bar icon hider animation" />
+</p>
+
+| Action | How It Works |
+|---|---|
+| **Choose icons to hide** | Enable **Show hidden icons / Hide other icons** in Settings (or click the footer divider button), then hold `⌘` and drag icons to the left of the `‹` divider. |
+| **Hide** | Click `‹` in the menu bar (or `›` in the panel footer). The divider widens to `10,000 pt`, pushing everything left of it cleanly off-screen. |
+| **Reveal** | **Right-click** or **`⌥`-click** the Agent Usage Bar menu bar item (or click `‹` in the panel footer). |
+| **Auto-rehide** | Pick `10s`, `15s`, `30s`, or `Never` in Settings to collapse hidden icons automatically after you finish using them. |
+| **Zero permissions** | Stores icon positions natively via macOS `NSStatusItem Preferred Position` defaults — no Accessibility, Screen Recording, or event taps needed. |
+
+---
+
+## Panel Views & Features
+
+| Priority Dashboard | All Usage | Settings &amp; Profiles |
+|:---:|:---:|:---:|
+| ![Priority View](docs/screenshots/panel-priority.png) | ![All Usage View](docs/screenshots/panel-all-usage.png) | ![Settings View](docs/screenshots/panel-settings.png) |
+
+- **Priority & All Usage Views** — Pin key accounts to **Priority** for a compact dashboard with weekly progress rings, drag-to-reorder handles, reset timestamps, and banked reset pills — or switch to **All Usage** for full Session, Weekly, and expandable Antigravity **Claude & GPT** buckets.
+- **Multi-Account Support** — Add multiple profiles per provider via isolated local config directories (`~/.config/agent-usage-bar/...`), label and reorder them, toggle menu bar visibility per account, or view each agent separately vs. highest available quota.
+- **Banked Reset Tracking with Daily Local Ledger** — Logs banked limit resets locally in `~/Library/Application Support/AgentUsageBar/resets-log.json`, calculating remaining expiration days offline and reconciling remotely at most once per day (or when you click Refresh / press `⌘R`). Expiring resets under 7 days highlight in red.
+- **Smart Running-App-Aware Polling** — Detects open AI desktop apps and active CLI processes with zero subprocess overhead. Running providers refresh on your chosen cadence (`30m`, `15m`, `5m`, `1m`, or `Live`), while idle providers throttle down to 15 minutes with per-account failure backoff.
+- **Auto-Start for 5-Hour Windows** — Per-account `5h` auto-start buttons can trigger the next 5-hour session automatically when one opens using that agent's own CLI, guarded against duplicate sends, macOS wake events, and retries (with `--test-autostart` dry-run verification).
 
 ---
 
 ## Performance & Resource Usage
 
-Built natively in SwiftUI and AppKit to stay silent in the background until something changes:
+Built natively in SwiftUI and AppKit to stay completely quiet between checks:
 
-| Metric | Measured Idle Usage |
-|---|---|
+| Metric | Measured Idle Impact |
+|---|---:|
 | **CPU** | `0.0%` |
 | **GPU** | `0%` |
 | **Memory (RAM)** | `~18 MB` |
 | **Disk I/O** | `0 B/s` |
 | **Energy Impact** | `0.0` |
 
-**How it stays near zero at idle:**
-- **Event-driven menu bar updates** — Schedules a single one-shot timer for the next real visual boundary (countdown minute tick, hour-dot change, day rollover, or midnight) instead of waking on a fixed loop.
-- **Appearance-adaptive 2x bitmap caching** — Pre-renders crisp light and dark sRGB bitmaps only when the visual snapshot actually changes, avoiding CoreUI redraw loops and KVO churn.
-- **14-day CLI & plan caching** — Caches resolved executable paths, Node tool folders, and plan metadata across launches (overridden immediately on manual `⌘R` refresh).
-- **Running-app awareness & daily ledger** — Skips unnecessary subprocess spawns for inactive providers and avoids polling banked reset endpoints more than once a day.
+- **Event-driven menu bar scheduling** — Arms a single one-shot timer for the next real visual boundary (countdown minute tick, hour-dot transition, day rollover, or midnight) instead of polling every 60 seconds.
+- **Pre-rendered appearance-adaptive 2x sRGB bitmaps** — Draws light and dark status bar images once per state change with snapshot equality checks, avoiding CoreUI redraw loops and KVO overhead.
+- **14-day CLI path & plan caches + daily ledger** — Caches resolved executable paths, Node tool folders, and Antigravity plan metadata across launches (bypassed immediately on manual `⌘R` refresh) and skips redundant banked-reset API calls.
 
 ---
 
 ## Privacy & Security
 
-- **100% Local Execution** — Runs completely on your Mac using your own installed CLIs and existing local sessions.
-- **Zero Telemetry & Zero Backend** — No analytics, crash reporters, external servers, or third-party data transmission.
-- **No Plaintext Credential Storage** — Never stores or logs API keys, passwords, or OAuth tokens. Banked-reset reads rely on your local CLI session/Keychain read-only and never refresh or persist secrets.
-- **Read-Only Quota Checks** — Fetching usage metrics never spends a Codex or Claude banked reset.
-- **Minimal Permissions** — Does not request Accessibility, Screen Recording, or Input Monitoring permissions.
+- **100% Local** — Runs entirely on your Mac using your own installed CLIs and existing local sessions.
+- **Zero Telemetry & Zero Backend** — No analytics, crash reporters, remote servers, or third-party data collection.
+- **No Plaintext Credential Storage** — Never stores or logs API keys, passwords, or OAuth tokens. Read-only banked-reset checks use your existing local Keychain/CLI auth in-memory without refreshing or persisting secrets.
+- **Read-Only Quota Checks** — Reading usage limits never spends a Codex or Claude banked reset.
+- **Minimal Permissions** — Requires zero Accessibility, Screen Recording, or Input Monitoring permissions.
 
 ---
 
 ## How Each Agent Is Read
 
-| Agent | Source | Reset Times |
+| Agent | Local Data Source | Quotas &amp; Reset Times |
 |---|---|---|
-| **Codex** | Runs `codex app-server` (JSON-RPC over stdin/stdout): `initialize` → `account/read {refreshToken: false}` → `account/rateLimits/read` | Exact (`resetsAt`) + banked resets |
-| **Claude** *(primary)* | Runs a standalone signed-in `claude` CLI with `--input-format stream-json` (`initialize` → `get_usage`). No prompt, tools, MCP servers, or hooks run; banked grants use the local Keychain credential read-only | Exact (`resets_at`) + banked resets |
-| **Claude** *(fallback)* | `~/Library/Application Support/Claude/plan-usage-history.json`, written by the Claude desktop app while its menu bar icon is enabled | Estimated from history (marked with `~`) |
-| **Antigravity** | Local CLI / language server status (`GetUserStatus`) using `~/.gemini/antigravity/daemon/hub_*.json` | Exact per-model `resetTime` |
+| **Codex** | `codex app-server` JSON-RPC over stdin/stdout (`initialize` → `account/read {refreshToken: false}` → `account/rateLimits/read`) | Exact 5h &amp; Weekly (`resetsAt`) + banked resets |
+| **Claude** *(primary)* | Signed-in `claude` CLI with `--input-format stream-json` (`initialize` → `get_usage`; no prompt, tools, MCP, or hooks) + local Keychain banked-grant read | Exact 5h &amp; Weekly (`resets_at`) + banked resets |
+| **Claude** *(fallback)* | `~/Library/Application Support/Claude/plan-usage-history.json` (written by the Claude app while its menu bar icon is enabled) | Estimated from local history (`~`) |
+| **Antigravity** | Local CLI / language server status (`GetUserStatus`) discovered via `~/.gemini/antigravity/daemon/hub_*.json` | Exact per-model `resetTime` (Gemini + optional Claude/GPT) |
 
 ---
 
-## Requirements & Quick Build / Install
+## Requirements & Install
 
 ### Requirements
 
@@ -87,7 +124,7 @@ Built natively in SwiftUI and AppKit to stay silent in the background until some
 - **Swift 5.9+** / Xcode Command Line Tools (`xcode-select --install`)
 - One or more signed-in CLIs: `claude`, `codex`, or `antigravity`
 
-### Build & Install
+### Quick Build & Install
 
 ```bash
 git clone https://github.com/BPDRED/AgentUsageBar.git
@@ -95,13 +132,13 @@ cd AgentUsageBar
 ./build.sh --install
 ```
 
-`./build.sh --install` compiles a release binary, bundles `./build/Agent Usage Bar.app` with app and provider icons, copies it to `~/Applications`, and launches it.
+`./build.sh --install` compiles a release build, packages `build/Agent Usage Bar.app` with app and provider icons, installs it to `~/Applications`, and launches it.
 
-### Other Useful Commands
+### Useful Commands
 
 ```bash
 ./build.sh                                    # Build ./build/Agent Usage Bar.app without installing
-.build/release/AgentUsageBar --dump           # Print live readings to the terminal
+.build/release/AgentUsageBar --dump           # Print live quota readings in the terminal
 .build/release/AgentUsageBar --test-autostart # Run the auto-start scheduler self-test (sends nothing)
 ```
 
@@ -109,4 +146,4 @@ cd AgentUsageBar
 
 ## License
 
-Modelled on the AI-agents module of [vorssaint-utils](https://github.com/vorssaint/vorssaint-utils). Parts of the codebase adapted from it (the CLI line channel, Claude/Codex readers, and tool-folder discovery) retain the **GPL-3.0-or-later** license. Antigravity support, the Priority dashboard, banked-reset ledger, and UI redesign are original additions.
+Modelled on the AI-agents module of [vorssaint-utils](https://github.com/vorssaint/vorssaint-utils) (GPL-3.0-or-later); adapted components (the CLI line channel, Claude/Codex readers, and tool-folder discovery) retain the **GPL-3.0-or-later** license. The menu bar icon hider divider technique is adapted from [Ice](https://github.com/jordanbaird/Ice) (**GPL-3.0**).
