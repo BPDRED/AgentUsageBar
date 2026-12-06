@@ -339,7 +339,7 @@ final class UsageStore: ObservableObject {
         updateFastPollActivity()
         guard !isSleeping, !isScreenLocked else { return }
         let interval = refreshIntervalSeconds
-        let tolerance: TimeInterval = refreshMinutes == 0 ? 1.5 : (refreshMinutes == 1 ? 2.0 : min(60.0, interval * 0.1))
+        let tolerance: TimeInterval = refreshMinutes == 0 ? 1.5 : (refreshMinutes == 1 ? 2.0 : (refreshMinutes <= 3 ? 5.0 : min(60.0, interval * 0.1)))
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh(force: false) }
         }

@@ -956,8 +956,8 @@ struct UsagePanel: View {
     // MARK: - Settings View
 
     private func settingsView(_ t: PanelTheme) -> some View {
-        // Refresh starts from 30m -> 15m -> 5m -> 1m -> Live
-        let refreshStops: [(Int, String)] = [(30, "30m"), (15, "15m"), (5, "5m"), (1, "1m"), (0, "Live")]
+        // Refresh starts from 30m -> 15m -> 5m -> 3m -> 1m -> Live
+        let refreshStops: [(Int, String)] = [(30, "30m"), (15, "15m"), (5, "5m"), (3, "3m"), (1, "1m"), (0, "Live")]
         let rehideStops: [(Int, String)] = [(10, "10s"), (15, "15s"), (30, "30s"), (0, "Never")]
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -1360,8 +1360,9 @@ struct UsagePanel: View {
     }
 
     private func refreshStopIndex(_ minutes: Int) -> Int {
-        if minutes == 0 { return 4 }
-        if minutes <= 2 { return 3 }
+        if minutes == 0 { return 5 }
+        if minutes <= 1 { return 4 }
+        if minutes <= 3 { return 3 }
         if minutes <= 9 { return 2 }
         if minutes <= 22 { return 1 }
         return 0
