@@ -49,8 +49,8 @@ Keep extra status icons out of sight without running a separate menu bar manager
 
 | Action | How It Works |
 |---|---|
-| **Choose icons to hide** | Enable **Show hidden icons / Hide other icons** in Settings (or click the footer divider button), then hold `⌘` and drag icons to the left of the `‹` divider. |
-| **Hide** | Click `‹` in the menu bar (or `›` in the panel footer). The divider widens to `10,000 pt`, pushing everything left of it cleanly off-screen. |
+| **Add icons to hide** | Turn on **Show hidden icons / Hide other icons** in Settings (or click the footer divider button) to place `‹` in your menu bar. Then hold **`⌘`** and drag any menu bar icon **to the left of `‹`** to add it to the hidden group (`⌘`-drag it back to the right of `‹` anytime to keep it always visible). |
+| **Hide** | Click `‹` in the menu bar (or `›` in the panel footer). The divider widens to `10,000 pt`, pushing every icon to its left cleanly off-screen. |
 | **Reveal** | **Right-click** or **`⌥`-click** the Agent Usage Bar menu bar item (or click `‹` in the panel footer). |
 | **Auto-rehide** | Pick `10s`, `15s`, `30s`, or `Never` in Settings to collapse hidden icons automatically after you finish using them. |
 | **Zero permissions** | Stores icon positions natively via macOS `NSStatusItem Preferred Position` defaults — no Accessibility, Screen Recording, or event taps needed. |
@@ -63,12 +63,12 @@ Keep extra status icons out of sight without running a separate menu bar manager
 |:---:|:---:|
 | ![Priority View](docs/screenshots/panel-priority.png) | ![All Usage View](docs/screenshots/panel-all-usage.png) |
 
-| Settings &amp; Profiles | Add Account |
+| Settings &amp; Profiles | Add Account (Installed CLIs Only) |
 |:---:|:---:|
-| ![Settings View](docs/screenshots/panel-settings.png) | ![Add Account View](docs/screenshots/panel-add-account.png) |
+| ![Settings View](docs/screenshots/panel-settings.png) | ![Add Account Provider Selection](docs/screenshots/panel-add-account.png) |
 
 - **Priority & All Usage Views** — Pin key accounts to **Priority** for a compact dashboard with weekly progress rings, drag-to-reorder handles, reset timestamps, and banked reset pills — or switch to **All Usage** for full Session, Weekly, and expandable Antigravity **Claude & GPT** buckets.
-- **Guided Multi-Account Setup** — Click `+` to open **Add Account**: pick an installed CLI (`Claude`, `Codex`, or `Antigravity`), choose a preset or unique label, and launch its isolated local config directory (`~/.config/agent-usage-bar/...`) directly from the panel. Manage visibility, ordering, renaming, and menu bar grouping per profile.
+- **Guided Multi-Account Setup** — Click `+` to open **Add Account**: only providers whose CLI (`claude`, `codex`, or `agy`) is installed on your Mac appear in the list. Select one, enter a unique label, and launch its isolated local config directory (`~/.config/agent-usage-bar/...`) directly from the panel. Manage visibility, ordering, renaming, and menu bar grouping per profile.
 - **Banked Reset Tracking with Daily Local Ledger** — Logs banked limit resets locally in `~/Library/Application Support/AgentUsageBar/resets-log.json`, calculating remaining expiration days offline and reconciling remotely at most once per day (or when you click Refresh / press `⌘R`). Expiring resets under 7 days highlight in red.
 - **Smart Running-App-Aware Polling** — Detects open AI desktop apps and active CLI processes with zero subprocess overhead. Running providers refresh on your chosen cadence (`30m`, `15m`, `5m`, `1m`, or `Live`), while idle providers throttle down to 15 minutes with per-account failure backoff.
 - **Auto-Start for 5-Hour Windows** — Per-account `5h` auto-start buttons can trigger the next 5-hour session automatically when one opens using that agent's own CLI, guarded against duplicate sends, macOS wake events, and retries (with `--test-autostart` dry-run verification).
