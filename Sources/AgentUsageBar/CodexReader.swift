@@ -19,7 +19,7 @@ enum CodexReader {
         return Executables.first(bundled + folders.map { $0 + "/codex" })
     }
 
-    static func environment(for executable: URL, home: String) -> [String: String] {
+    static func environment(for executable: URL, home: String, codexHome: String? = nil) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         // A Finder-launched app only has the system PATH; an npm-installed
         // codex needs `node`, which usually sits beside it.
@@ -27,15 +27,16 @@ enum CodexReader {
             + Executables.toolFolders(home: home) + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]
         env["PATH"] = path.joined(separator: ":")
         env["LANG"] = "en_US.UTF-8"
+        if let codexHome { env["CODEX_HOME"] = codexHome }
         return env
     }
 
-    static func read(home: String = NSHomeDirectory()) -> ProviderReport {
+    static func read(home: String = NSHomeDirectory(), codexHome: String? = nil) -> ProviderReport {
         guard let exe = executable(home: home) else {
             return .failed(.codex, "Codex not found. Install the Codex CLI or the ChatGPT/Codex app.")
         }
         guard let channel = LineChannel(executable: exe, arguments: ["-c", "features.plugins=false", "app-server"],
-                                        environment: environment(for: exe, home: home), timeout: timeout) else {
+                                        environment: environment(for: exe, home: home, codexHome: codexHome), timeout: timeout) else {
             return .failed(.codex, "Couldn't start Codex.")
         }
         defer { channel.close() }

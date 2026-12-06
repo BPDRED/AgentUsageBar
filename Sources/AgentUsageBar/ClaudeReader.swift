@@ -14,18 +14,25 @@ import Foundation
 enum ClaudeReader {
     static let timeout: TimeInterval = 25
 
-    static func read(home: String = NSHomeDirectory(), now: Date = Date()) -> ProviderReport {
+    static func read(home: String = NSHomeDirectory(), configDir: String? = nil, now: Date = Date()) -> ProviderReport {
         var cliProblem: String?
         if let exe = executable(home: home) {
-            switch askCLI(exe, home: home) {
+            switch askCLI(exe, home: home, configDir: configDir) {
             case .success(var report):
-                // Held resets come from a second, read-only request (see ClaudeResets).
-                if let resets = ClaudeResets.read(cliExecutable: exe) { report.bankedResets = resets }
+                // Held resets come from a second, read-only request (with cached 429 fallback in ClaudeResets).
+                if configDir == nil, let resets = ClaudeResets.read(cliExecutable: exe, now: now) {
+                    report.bankedResets = resets
+                }
                 return report
             case .failure(let problem): cliProblem = problem
             }
         }
+        if configDir != nil {
+            return .failed(.claude, cliProblem ?? "Sign in to this Claude CLI account.")
+        }
         var report = fromAppHistory(home: home, now: now)
+        let cachedResets = ClaudeResets.cached(now: now)
+        if !cachedResets.isEmpty { report.bankedResets = cachedResets }
         if let cliProblem, report.windows.isEmpty {
             report.problem = [cliProblem, report.problem].compactMap { $0 }.joined(separator: " ")
         }
@@ -42,7 +49,7 @@ enum ClaudeReader {
         return Executables.first(folders.map { $0 + "/claude" })
     }
 
-    static func environment(for executable: URL, home: String) -> [String: String] {
+    static func environment(for executable: URL, home: String, configDir: String? = nil) -> [String: String] {
         let keep = ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
         // Tokens/routing inherited from whoever launched us must not replace
         // Claude Code's own sign-in.
@@ -50,19 +57,20 @@ enum ClaudeReader {
             keep.contains($0.key) || (!$0.key.hasPrefix("CLAUDE") && !$0.key.hasPrefix("ANTHROPIC_"))
         }
         env["DISABLE_AUTOUPDATER"] = "1"
+        if let configDir { env["CLAUDE_CONFIG_DIR"] = configDir }
         let path = [executable.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin"]
             + Executables.toolFolders(home: home) + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]
         env["PATH"] = path.joined(separator: ":")
         return env
     }
 
-    static func askCLI(_ exe: URL, home: String) -> Result<ProviderReport, String> {
+    static func askCLI(_ exe: URL, home: String, configDir: String? = nil) -> Result<ProviderReport, String> {
         let arguments = ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                          "--no-session-persistence", "--tools", "", "--strict-mcp-config",
                          "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "",
                          "--settings", "{\"disableAllHooks\":true}"]
         guard let channel = LineChannel(executable: exe, arguments: arguments,
-                                        environment: environment(for: exe, home: home), timeout: timeout) else {
+                                        environment: environment(for: exe, home: home, configDir: configDir), timeout: timeout) else {
             return .failure("Couldn't start Claude Code.")
         }
         defer { channel.close() }

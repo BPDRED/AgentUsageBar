@@ -1,11 +1,10 @@
 import Darwin
 import Foundation
 
-/// Antigravity's own CLI answers the read-only slash command `/usage` in print
-/// mode without running a model turn (0 tokens, no conversation), using its own
-/// sign-in. It works whether or not the Antigravity app is open:
+/// Antigravity's own CLI reports read-only usage limits without running a model
+/// turn (0 tokens, no conversation), using its own sign-in:
 ///
-///     agy -p /usage --output-format json
+///     agy usage --json
 ///     → command.data.groups[] { name, buckets[] { window: "5h"|"weekly",
 ///                                                remaining_fraction, reset_time } }
 extension AntigravityReader {
@@ -15,17 +14,14 @@ extension AntigravityReader {
         Executables.first([home + "/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
     }
 
-    static func readCLI(_ agy: URL, home: String) -> Result<ProviderReport, String> {
+    static func readCLI(_ agy: URL, home: String, sandboxHome: String? = nil) -> Result<ProviderReport, String> {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [agy.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin",
                        env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"].joined(separator: ":")
-        // `agy usage --json` (agy 1.5.22+, as T3 Code reads it); older agy answers `-p /usage`.
-        var output = runOnce(agy, arguments: ["usage", "--json"], environment: env, timeout: cliTimeout)
-        if output.map({ !String(decoding: $0, as: UTF8.self).contains("\"command\"") }) ?? true {
-            output = runOnce(agy, arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "25s"],
-                             environment: env, timeout: cliTimeout)
-        }
-        guard let output else {
+        if let sandboxHome { env["HOME"] = sandboxHome }
+        // Only invoke non-interactive `agy usage --json` (never fall back to `-p /usage`,
+        // because print mode triggers an interactive browser OAuth flow when offline).
+        guard let output = runOnce(agy, arguments: ["usage", "--json"], environment: env, timeout: cliTimeout) else {
             return .failure("The Antigravity CLI didn't answer in time.")
         }
         // The CLI may log lines before the JSON result; take the last object.

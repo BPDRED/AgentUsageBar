@@ -15,6 +15,60 @@ enum Provider: String, CaseIterable, Identifiable {
         case .antigravity: return "Antigravity"
         }
     }
+
+    var shortName: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .antigravity: return "AGY"
+        }
+    }
+
+    var cliBinaryName: String {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .antigravity: return "agy"
+        }
+    }
+
+    var sandboxPrefix: String { cliBinaryName }
+
+    func isCLIInstalled(home: String = NSHomeDirectory()) -> Bool {
+        switch self {
+        case .claude: return ClaudeReader.executable(home: home) != nil
+        case .codex: return CodexReader.executable(home: home) != nil
+        case .antigravity: return AntigravityReader.cliExecutable(home: home) != nil
+        }
+    }
+}
+
+struct ConnectedAccount: Identifiable, Codable, Equatable, Hashable {
+    let id: String           // "default.<provider>" or "sandbox.<provider>.<slug>"
+    let provider: Provider
+    var label: String        // "Default", "Personal", "Work", custom label, etc.
+    let sandboxDir: String?  // nil for default home CLI; full path under ~/.config/agent-usage-bar/ for sandboxed
+    var isDefault: Bool { sandboxDir == nil }
+}
+
+extension Provider: Codable {}
+
+enum DepletedTimeMode: String, CaseIterable, Identifiable {
+    case clock, remaining
+    var id: String { rawValue }
+    var label: String { self == .clock ? "Clock" : "Remaining" }
+}
+
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system, dark, light
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+}
+
+enum PanelTab: String, CaseIterable, Identifiable {
+    case priority, allUsage
+    var id: String { rawValue }
+    var label: String { self == .priority ? "Priority" : "All Usage" }
 }
 
 /// A banked reset kept on the account until used or expired.
@@ -58,6 +112,73 @@ struct ProviderReport: Identifiable {
 
     static func failed(_ provider: Provider, _ problem: String) -> ProviderReport {
         ProviderReport(provider: provider, problem: problem)
+    }
+
+    /// Filters windows for display (on Antigravity, Claude & GPT limits stay hidden unless toggled).
+    func visibleWindows(showAgyThirdParty: Bool) -> [UsageWindow] {
+        guard provider == .antigravity, !showAgyThirdParty else { return windows }
+        let filtered = windows.filter { w in
+            let lowerTitle = w.title.lowercased()
+            let lowerId = w.id.lowercased()
+            return !lowerTitle.contains("claude")
+                && !lowerTitle.contains("gpt")
+                && !lowerId.contains("3p")
+        }
+        return filtered.isEmpty ? windows : filtered
+    }
+
+    /// Primary 5-hour / session window shown in the menu bar.
+    var sessionWindow: UsageWindow? {
+        sessionWindow(showAgyThirdParty: true)
+    }
+
+    func sessionWindow(showAgyThirdParty: Bool) -> UsageWindow? {
+        let pool = visibleWindows(showAgyThirdParty: showAgyThirdParty)
+        return pool.filter(\.isSession).max(by: { $0.usedPercent < $1.usedPercent })
+            ?? pool.max(by: { $0.usedPercent < $1.usedPercent })
+    }
+
+    /// Primary weekly window (drives the weekly notification corner dot & days warning).
+    var weeklyWindow: UsageWindow? {
+        weeklyWindow(showAgyThirdParty: true)
+    }
+
+    func weeklyWindow(showAgyThirdParty: Bool) -> UsageWindow? {
+        let nonSession = visibleWindows(showAgyThirdParty: showAgyThirdParty).filter { !$0.isSession }
+        let primaryWeekly = nonSession.filter {
+            !$0.id.contains("scoped") && (
+                $0.title.localizedCaseInsensitiveContains("week")
+                || $0.title.localizedCaseInsensitiveContains("7")
+                || $0.id.localizedCaseInsensitiveContains("week")
+                || $0.id.localizedCaseInsensitiveContains("seven")
+            )
+        }
+        return (primaryWeekly.isEmpty ? nonSession : primaryWeekly).max(by: { $0.usedPercent < $1.usedPercent })
+    }
+
+    /// Soonest banked reset expiring within 6 days (shown at far left of the menu bar).
+    func urgentBankedReset(now: Date = Date()) -> BankedReset? {
+        bankedResets.compactMap { reset -> (BankedReset, TimeInterval)? in
+            guard let expires = reset.expiresAt else { return nil }
+            let remaining = expires.timeIntervalSince(now)
+            guard remaining > 0, remaining < 6 * 86_400 else { return nil }
+            return (reset, remaining)
+        }
+        .min(by: { $0.1 < $1.1 })?
+        .0
+    }
+
+    /// Shows all banked resets expiring in < 5 days if 2+ qualify; otherwise only the soonest single reset.
+    func displayedBankedResets(now: Date = Date()) -> [BankedReset] {
+        guard !bankedResets.isEmpty else { return [] }
+        let sorted = bankedResets.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
+        let under5 = sorted.filter { reset in
+            guard let expires = reset.expiresAt else { return false }
+            let remaining = expires.timeIntervalSince(now)
+            return remaining > 0 && remaining < 5 * 86_400
+        }
+        if under5.count >= 2 { return under5 }
+        return sorted.first.map { [$0] } ?? []
     }
 }
 

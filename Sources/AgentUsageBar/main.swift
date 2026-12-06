@@ -4,17 +4,31 @@ import SwiftUI
 import AppKit
 import Combine
 
-/// A plain NSStatusItem: its button shows one template image, so macOS
-/// draws it in the right colour for the menu bar, as it does for the
-/// agents' own icons.
-/// - Click: opens the panel. The panel's views exist only while it's open.
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// A plain NSStatusItem: its button renders a 2x colored bitmap tuned to the
+/// menu bar's current appearance (light or dark), with a fixed, pointer-free
+/// top-anchored floating panel that never shifts when navigating views.
+/// - Click: opens/closes the panel. The panel's views exist only while open.
 /// - Right-click or Option-click: shows or hides the icons left of the divider.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = UsageStore()
     private var item: NSStatusItem!
-    private let popover = NSPopover()
+    private var panel: FloatingPanel?
+    private var anchorX: CGFloat = 0
+    private var anchorTopY: CGFloat = 0
+    private var currentCardHeight: CGFloat = 320
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var resignObserver: NSObjectProtocol?
     private var changes: AnyCancellable?
+    private var appearanceObs: NSKeyValueObservation?
+    private var labelTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MenuBarHider.seedPositions()
@@ -24,25 +38,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
         store.applyHider()
-        updateLabel()
+        appearanceObs = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.updateLabel(force: true) }
+        }
+        labelTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateLabel() }
+        }
+        labelTimer?.tolerance = 10
+        updateLabel(force: true)
         // objectWillChange fires before the change lands; draw on the next turn.
         changes = store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.updateLabel() }
         }
     }
 
-    private var lastLabel = ""
+    private var lastSnapshot: MenuBarSnapshot?
+    private var lastDark: Bool?
 
-    /// Rebuilds the label image only when its text actually changes.
-    private func updateLabel() {
-        let key = store.menuBarItems.map { "\($0.provider.rawValue)=\($0.text)" }.joined(separator: "|")
-        if key != lastLabel || item.button?.image == nil {
-            lastLabel = key
-            item.button?.image = store.menuBarImage
+    private var isDarkMenuBar: Bool {
+        item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    /// Rebuilds the label image only when its visual snapshot or appearance changes.
+    private func updateLabel(force: Bool = false) {
+        let snapshot = store.menuBarSnapshot()
+        let dark = isDarkMenuBar
+        if force || snapshot != lastSnapshot || dark != lastDark || item.button?.image == nil {
+            lastSnapshot = snapshot
+            lastDark = dark
+            item.button?.image = MenuBarLabel.render(snapshot, dark: dark)
         }
         item.button?.toolTip = store.menuBarTooltip
     }
@@ -57,23 +82,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func togglePanel() {
-        guard let button = item.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-            return
+        if panel != nil {
+            closePanel()
+        } else {
+            openPanel()
         }
-        let host = NSHostingController(rootView: UsagePanel(store: store))
-        host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
+    }
+
+    private func openPanel() {
+        guard let button = item.button, let buttonWindow = button.window else { return }
+        store.panelTab = .priority
         store.refreshIfStale()
+
+        let buttonScreenRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = buttonWindow.screen ?? NSScreen.main
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let fullFrame = screen?.frame ?? visibleFrame
+
+        let panelWidth: CGFloat = 380
+        let shadowPadH: CGFloat = 16
+        let shadowPadTop: CGFloat = 2
+        let shadowPadBottom: CGFloat = 22
+        let hostWidth = panelWidth + shadowPadH * 2
+
+        // Fixed top-center anchor under the menu bar icon with a crisp 6pt gap and no pointer.
+        let cardTopY = buttonScreenRect.minY - 6
+        let cardX = min(
+            max(round(buttonScreenRect.midX - panelWidth / 2), fullFrame.minX + 8),
+            fullFrame.maxX - panelWidth - 8
+        )
+        let maxAvailH = max(280, cardTopY - visibleFrame.minY - 12)
+        let hostHeight = maxAvailH + shadowPadTop + shadowPadBottom
+
+        anchorX = cardX
+        anchorTopY = cardTopY
+        currentCardHeight = min(320, maxAvailH)
+
+        let root = VStack(spacing: 0) {
+            UsagePanel(store: store, maxPanelHeight: maxAvailH, onHeightChange: { [weak self] height in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.currentCardHeight = min(max(120, ceil(height)), maxAvailH)
+                }
+            })
+            .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 8)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, shadowPadH)
+        .padding(.top, shadowPadTop)
+        .padding(.bottom, shadowPadBottom)
+        .frame(width: hostWidth, height: hostHeight, alignment: .top)
+
+        let host = NSHostingView(rootView: root)
+        let p = FloatingPanel(
+            contentRect: NSRect(
+                x: cardX - shadowPadH,
+                y: (cardTopY + shadowPadTop) - hostHeight,
+                width: hostWidth,
+                height: hostHeight
+            ),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .statusBar
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isMovable = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        host.wantsLayer = true
+        p.contentView = host
+        panel = p
+
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        p.makeKeyAndOrderFront(nil)
+
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel != nil else { return }
+                let loc = NSEvent.mouseLocation
+                if self.cardScreenRect.contains(loc) { return }
+                if let btn = self.item.button, let win = btn.window {
+                    let rect = win.convertToScreen(btn.convert(btn.bounds, to: nil))
+                    if rect.contains(loc) { return }
+                }
+                self.closePanel()
+            }
+        }
+
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let panel = self.panel, event.window === panel else { return event }
+            let loc = NSEvent.mouseLocation
+            if !self.cardScreenRect.contains(loc) {
+                Task { @MainActor [weak self] in self?.closePanel() }
+                return nil
+            }
+            return event
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                if self?.panel?.firstResponder is NSTextView {
+                    return event
+                }
+                Task { @MainActor [weak self] in self?.closePanel() }
+                return nil
+            }
+            return event
+        }
+
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.closePanel() }
+        }
+    }
+
+    private var cardScreenRect: NSRect {
+        NSRect(x: anchorX, y: anchorTopY - currentCardHeight, width: 380, height: currentCardHeight)
     }
 
     /// Drop the panel's views when it closes, so nothing draws or ticks while hidden.
-    func popoverDidClose(_ notification: Notification) {
-        popover.contentViewController = nil
+    private func closePanel() {
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        if let o = resignObserver { NotificationCenter.default.removeObserver(o); resignObserver = nil }
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
     }
 }
 
@@ -123,6 +263,11 @@ if let flag = CommandLine.arguments.firstIndex(of: "--claude-history-at"), flag 
 /// `--render <file.png>` draws the panel offscreen with live data (for checking the UI).
 if let flag = CommandLine.arguments.firstIndex(of: "--render"), flag + 1 < CommandLine.arguments.count {
     let path = CommandLine.arguments[flag + 1]
+    let renderViewArg: String? = {
+        guard let idx = CommandLine.arguments.firstIndex(of: "--render-view"), idx + 1 < CommandLine.arguments.count else { return nil }
+        return CommandLine.arguments[idx + 1]
+    }()
+    let pinAll = CommandLine.arguments.contains("--render-pin-all")
     MainActor.assumeIsolated {
         _ = NSApplication.shared
         let store = UsageStore(runsAutoStart: false)
@@ -130,26 +275,38 @@ if let flag = CommandLine.arguments.firstIndex(of: "--render"), flag + 1 < Comma
         while (store.isRefreshing || store.lastRefresh == nil), Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         }
-        let view = NSHostingView(rootView: UsagePanel(store: store).background(Color(nsColor: .windowBackgroundColor)))
+        if pinAll {
+            store.overridePinnedForRender(store.activeAccounts.map(\.id))
+        }
+        let renderStartView: RenderPanelScreen
+        switch renderViewArg {
+        case "all":
+            store.panelTab = .allUsage
+            renderStartView = .dashboard
+        case "settings":
+            renderStartView = .settings
+        default:
+            store.panelTab = .priority
+            renderStartView = .dashboard
+        }
+        let view = NSHostingView(rootView: UsagePanel(store: store, initialScreen: renderStartView).background(Color.clear))
         view.frame.size = view.fittingSize
         view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
         }
-        // The status-bar label as macOS would tint it on a light and a dark bar, at 2x.
-        let label = MenuBarLabel.render(store.menuBarItems)
-        for (suffix, background, ink) in [("light", NSColor(white: 0.93, alpha: 1), NSColor.black),
-                                          ("dark", NSColor(white: 0.12, alpha: 1), NSColor.white)] {
+        // The status-bar label rendered on a light and a dark bar, at 2x.
+        let snapshot = store.menuBarSnapshot()
+        for (suffix, darkBar, background) in [("light", false, NSColor(white: 0.93, alpha: 1)),
+                                              ("dark", true, NSColor(white: 0.10, alpha: 1))] {
+            let label = MenuBarLabel.render(snapshot, dark: darkBar)
             let size = NSSize(width: label.size.width * 2 + 24, height: label.size.height * 2 + 8)
             let canvas = NSImage(size: size, flipped: false) { rect in
                 background.setFill(); rect.fill()
                 let target = NSRect(x: 12, y: 4, width: label.size.width * 2, height: label.size.height * 2)
-                let tinted = NSImage(size: target.size, flipped: false) { r in
-                    label.draw(in: r); ink.set(); r.fill(using: .sourceAtop); return true
-                }
-                tinted.draw(in: target)
+                label.draw(in: target)
                 return true
             }
             if let tiff = canvas.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) {

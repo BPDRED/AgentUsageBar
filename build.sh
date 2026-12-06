@@ -28,6 +28,8 @@ for s in "" "@2x" "@3x"; do
 done
 # Codex's menu bar glyph: the Codex mark (mono), kept in Resources/icons (see SOURCES.txt).
 cp Resources/icons/codex-menubarTemplate*.png "$RES/"
+[[ -f Resources/icons/codex-color.png ]] && cp Resources/icons/codex-color.png "$RES/"
+[[ -f Resources/icons/antigravity-color.png ]] && cp Resources/icons/antigravity-color.png "$RES/"
 # Antigravity's menu bar glyph lives inside its app.asar; Resources/icons keeps a copy.
 ASAR=/Applications/Antigravity.app/Contents/Resources/app.asar
 if [[ -f "$ASAR" ]]; then

@@ -14,9 +14,45 @@ import Foundation
 /// here can spend a reset.
 enum ClaudeResets {
     static let timeout: TimeInterval = 15
+    private static let cacheKey = "claude.bankedResets.cache.v1"
+    private static let fetchedAtKey = "claude.bankedResets.fetchedAt.v1"
+    private static let backoffUntilKey = "claude.bankedResets.backoffUntil.v1"
+    private static let cacheTTL: TimeInterval = 900
 
-    static func read(cliExecutable: URL) -> [BankedReset]? {
-        guard let token = accessToken() else { return nil }
+    static func cached(now: Date = Date()) -> [BankedReset] {
+        guard let raw = UserDefaults.standard.array(forKey: cacheKey) as? [[String: Any]] else { return [] }
+        return raw.compactMap { item -> BankedReset? in
+            guard let title = item["title"] as? String else { return nil }
+            let expires = (item["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0) }
+            if let expires, expires <= now { return nil }
+            return BankedReset(title: title, expiresAt: expires)
+        }
+        .sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
+    }
+
+    private static func saveCache(_ resets: [BankedReset], now: Date) {
+        let encoded: [[String: Any]] = resets.map { reset in
+            var dict: [String: Any] = ["title": reset.title]
+            if let expires = reset.expiresAt { dict["expiresAt"] = expires.timeIntervalSince1970 }
+            return dict
+        }
+        UserDefaults.standard.set(encoded, forKey: cacheKey)
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: fetchedAtKey)
+        UserDefaults.standard.removeObject(forKey: backoffUntilKey)
+    }
+
+    static func read(cliExecutable: URL, now: Date = Date()) -> [BankedReset]? {
+        let existing = cached(now: now)
+        let fetchedAt = UserDefaults.standard.double(forKey: fetchedAtKey)
+        let backoffUntil = UserDefaults.standard.double(forKey: backoffUntilKey)
+        if !existing.isEmpty, fetchedAt > 0, now.timeIntervalSince1970 - fetchedAt < cacheTTL {
+            return existing
+        }
+        if backoffUntil > now.timeIntervalSince1970 {
+            return existing
+        }
+
+        guard let token = accessToken() else { return existing }
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")!)
         request.timeoutInterval = timeout
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -26,16 +62,33 @@ enum ClaudeResets {
 
         let done = DispatchSemaphore(value: 0)
         var body: Data?
+        var statusCode = 0
+        var retryAfterSeconds: TimeInterval?
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         URLSession(configuration: config).dataTask(with: request) { data, response, _ in
-            if (response as? HTTPURLResponse)?.statusCode == 200 { body = data }
+            if let http = response as? HTTPURLResponse {
+                statusCode = http.statusCode
+                if let rawRetry = http.value(forHTTPHeaderField: "Retry-After"), let val = TimeInterval(rawRetry) {
+                    retryAfterSeconds = val
+                }
+            }
+            if statusCode == 200 { body = data }
             done.signal()
         }.resume()
         guard done.wait(timeout: .now() + timeout + 2) == .success, let body,
               let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              let status = json["cedar_ember"] as? [String: Any] else { return nil }
-        return grants(status)
+              let status = json["cedar_ember"] as? [String: Any] else {
+            let defaultDelay: TimeInterval = existing.isEmpty ? 60 : (statusCode == 429 ? 600 : 180)
+            let delay = statusCode == 429 && !existing.isEmpty
+                ? min(1800, max(60, retryAfterSeconds ?? 600))
+                : defaultDelay
+            UserDefaults.standard.set(now.addingTimeInterval(delay).timeIntervalSince1970, forKey: backoffUntilKey)
+            return existing
+        }
+        let parsed = grants(status, now: now)
+        saveCache(parsed, now: now)
+        return parsed
     }
 
     /// One row per reset left in each grant, soonest to expire first.

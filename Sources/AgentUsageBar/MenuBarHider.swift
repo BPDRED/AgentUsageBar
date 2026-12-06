@@ -76,12 +76,18 @@ final class MenuBarHider {
     func show(rehideAfter seconds: TimeInterval? = nil) {
         isHiding = false
         apply()
+        scheduleRehide(after: seconds ?? 0)
+    }
+
+    func scheduleRehide(after seconds: TimeInterval) {
         rehideTimer?.invalidate()
-        if let seconds, seconds > 0 {
-            rehideTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.hide() }
-            }
+        rehideTimer = nil
+        guard !isHiding, seconds > 0 else { return }
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.hide() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        rehideTimer = timer
     }
 
     @objc private func clicked() { hide() }

@@ -36,7 +36,7 @@ enum AntigravityReader {
             }
     }
 
-    static func read(home: String = NSHomeDirectory()) async -> ProviderReport {
+    static func read(home: String = NSHomeDirectory(), sandboxHome: String? = nil) async -> ProviderReport {
         guard FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
                 || FileManager.default.fileExists(atPath: home + "/.gemini/antigravity") else {
             return .failed(.antigravity, "Antigravity isn't installed.")
@@ -44,12 +44,15 @@ enum AntigravityReader {
         // First choice: the Antigravity CLI, which works with the app closed.
         var cliProblem: String?
         if let agy = cliExecutable(home: home) {
-            switch await runBlocking({ readCLI(agy, home: home) }) {
+            switch await runBlocking({ readCLI(agy, home: home, sandboxHome: sandboxHome) }) {
             case .success(var report):
-                report.plan = await currentPlan(home: home)
+                if sandboxHome == nil { report.plan = await currentPlan(home: home) }
                 return report
             case .failure(let problem): cliProblem = problem
             }
+        }
+        if sandboxHome != nil {
+            return .failed(.antigravity, cliProblem ?? "Sign in to this Antigravity CLI account.")
         }
         let live = hubs(home: home)
         guard !live.isEmpty else {
