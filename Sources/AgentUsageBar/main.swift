@@ -473,6 +473,46 @@ if CommandLine.arguments.contains("--test-autostart") {
         check("Antigravity primary session uses Gemini 5h", agPrimarySession?.id == "ag.gemini-5h" && Int((100 - (agPrimarySession?.usedPercent ?? 100)).rounded()) == 59)
         check("AutoStart skips disabled 3p-5h bucket", !AutoStart.startable(agMixed).contains { $0.id == "ag.3p-5h" })
 
+        // Test: Live (0) and 1m (1) poll all enabled accounts even when desktop app/CLI is closed,
+        // whereas 5m+ throttles closed providers when panel is closed.
+        let savedRefreshMinutes = store.refreshMinutes
+        let savedPanelOpen = store.isPanelOpen
+        store.isPanelOpen = false
+        let recentCheck = Date().addingTimeInterval(-30)
+        for acc in store.activeAccounts {
+            store.setAccountLastCheckedForTest(acc.id, at: recentCheck)
+        }
+        let expectedIds = Set(store.activeAccounts.map(\.id))
+        store.refreshMinutes = 0
+        let liveDue = Set(store.accountsDueForRefresh(force: false, running: []).map(\.id))
+        check("Live cadence polls closed providers without 15m throttle", liveDue == expectedIds)
+        store.refreshMinutes = 1
+        let oneMinDue = Set(store.accountsDueForRefresh(force: false, running: []).map(\.id))
+        check("1m cadence polls closed providers without 15m throttle", oneMinDue == expectedIds)
+        store.refreshMinutes = 5
+        let fiveMinClosedDue = store.accountsDueForRefresh(force: false, running: [])
+        check("5m cadence throttles closed providers when panel closed", fiveMinClosedDue.isEmpty)
+
+        // Test: Opening and closing the panel preserves the active refresh timer without resetting it.
+        store.refreshMinutes = 1
+        let timerBeforePanel = store.scheduledTimerForTest
+        store.isPanelOpen = true
+        let timerWhileOpen = store.scheduledTimerForTest
+        store.isPanelOpen = false
+        let timerAfterClose = store.scheduledTimerForTest
+        check("Opening/closing panel preserves running refresh timer", timerBeforePanel != nil && timerBeforePanel === timerWhileOpen && timerWhileOpen === timerAfterClose)
+
+        // Test: Sleep + screen-lock wake order (screensDidWake during 20s didWake grace) does not leave isScreenLocked stuck.
+        store.handleScreenSleepOrLock()
+        store.handleWillSleep()
+        store.handleScreenWakeOrUnlock(refreshNow: false)
+        check("screensDidWake during sleep grace clears isScreenLocked", !store.isScreenLockedForTest && store.isSleepingForTest)
+        store.finishWake(refreshNow: false, checkSystemLock: false)
+        check("didWake completion restores unlocked state and active refresh timer", !store.isSleepingForTest && !store.isScreenLockedForTest && store.scheduledTimerForTest != nil)
+
+        store.isPanelOpen = savedPanelOpen
+        store.refreshMinutes = savedRefreshMinutes
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
     }

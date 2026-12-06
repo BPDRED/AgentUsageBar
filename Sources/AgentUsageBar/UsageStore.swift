@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -244,8 +245,15 @@ final class UsageStore: ObservableObject {
     private nonisolated static let maxConcurrentFetches = 2
     var isPanelOpen = false {
         didSet {
-            if isPanelOpen != oldValue, !isSleeping, !isScreenLocked {
-                scheduleRefreshTimer()
+            guard isPanelOpen != oldValue else { return }
+            if isPanelOpen {
+                isSleeping = false
+                isScreenLocked = false
+                if timer == nil {
+                    scheduleRefreshTimer()
+                } else {
+                    updateFastPollActivity()
+                }
             }
         }
     }
@@ -291,33 +299,128 @@ final class UsageStore: ObservableObject {
     }
 
     /// Background checks start each agent's CLI for a few seconds; between
-    /// them the app does nothing. `0` means Live (live ~30s polling).
+    /// them the app does nothing. `0` means Live (15s polling).
     @AppStorage("refreshMinutes") var refreshMinutes = 15 {
         willSet { objectWillChange.send() }
-        didSet { scheduleRefreshTimer() }
+        didSet {
+            scheduleRefreshTimer()
+            if !isSleeping, !isScreenLocked,
+               lastRefresh == nil || Date().timeIntervalSince(lastRefresh!) >= refreshIntervalSeconds {
+                refresh(force: false)
+            }
+        }
     }
 
     var refreshIntervalLabel: String {
         refreshMinutes == 0 ? "Live" : "\(refreshMinutes)m"
     }
 
+    var refreshIntervalSeconds: TimeInterval {
+        refreshMinutes == 0 ? 15 : TimeInterval(max(1, refreshMinutes)) * 60
+    }
+
+    private func updateFastPollActivity() {
+        if !isSleeping && !isScreenLocked && refreshMinutes <= 1 {
+            if fastPollActivity == nil {
+                fastPollActivity = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiatedAllowingIdleSystemSleep,
+                    reason: "Fast usage refresh cadence"
+                )
+            }
+        } else if let act = fastPollActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            fastPollActivity = nil
+        }
+    }
+
     private func scheduleRefreshTimer() {
         timer?.invalidate()
         timer = nil
+        updateFastPollActivity()
         guard !isSleeping, !isScreenLocked else { return }
-        let interval: TimeInterval = refreshMinutes == 0 ? 30 : TimeInterval(max(1, refreshMinutes)) * 60
-        let tolerance: TimeInterval = refreshMinutes == 0 ? 5 : (refreshMinutes == 1 ? 10 : 60)
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let interval = refreshIntervalSeconds
+        let tolerance: TimeInterval = refreshMinutes == 0 ? 1.5 : (refreshMinutes == 1 ? 2.0 : min(60.0, interval * 0.1))
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh(force: false) }
         }
-        timer?.tolerance = tolerance
+        t.tolerance = tolerance
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
     private var timer: Timer?
+    private nonisolated(unsafe) var fastPollActivity: NSObjectProtocol?
     private var wakeTask: Task<Void, Never>?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isSleeping = false
     private var isScreenLocked = false
     private let runsAutoStart: Bool
+
+    var scheduledTimerForTest: Timer? { timer }
+    var isSleepingForTest: Bool { isSleeping }
+    var isScreenLockedForTest: Bool { isScreenLocked }
+    func setAccountLastCheckedForTest(_ accountId: String, at date: Date) {
+        lastAccountCheckedAt[accountId] = date
+    }
+
+    private static func isSessionScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    func handleWillSleep() {
+        isSleeping = true
+        wakeTask?.cancel()
+        wakeTask = nil
+        timer?.invalidate()
+        timer = nil
+        nextCheck?.invalidate()
+        nextCheck = nil
+        updateFastPollActivity()
+    }
+
+    func handleDidWake() {
+        wakeTask?.cancel()
+        timer?.invalidate()
+        timer = nil
+        nextCheck?.invalidate()
+        nextCheck = nil
+        wakeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(20)) // let the network come back
+            guard !Task.isCancelled, let self else { return }
+            self.finishWake(refreshNow: true)
+        }
+    }
+
+    func finishWake(refreshNow: Bool = true, checkSystemLock: Bool = true) {
+        wakeTask?.cancel()
+        wakeTask = nil
+        isSleeping = false
+        if checkSystemLock {
+            isScreenLocked = Self.isSessionScreenLocked()
+        }
+        updateFastPollActivity()
+        if !isScreenLocked {
+            scheduleRefreshTimer()
+            if refreshNow { refresh(force: false) }
+        }
+    }
+
+    func handleScreenSleepOrLock() {
+        isScreenLocked = true
+        timer?.invalidate()
+        timer = nil
+        updateFastPollActivity()
+    }
+
+    func handleScreenWakeOrUnlock(refreshNow: Bool = true) {
+        isScreenLocked = false
+        updateFastPollActivity()
+        guard !isSleeping else { return }
+        if timer == nil {
+            scheduleRefreshTimer()
+        }
+        if refreshNow { refreshIfStale() }
+    }
 
     init(runsAutoStart: Bool = true) {
         self.runsAutoStart = runsAutoStart
@@ -339,54 +442,18 @@ final class UsageStore: ObservableObject {
         // Pause background refresh & auto-start timers across Mac sleep so an expired
         // token refresh does not fire before Wi-Fi reconnects on wake.
         workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isSleeping = true
-                self.wakeTask?.cancel()
-                self.wakeTask = nil
-                self.timer?.invalidate()
-                self.timer = nil
-                self.nextCheck?.invalidate()
-                self.nextCheck = nil
-            }
+            Task { @MainActor [weak self] in self?.handleWillSleep() }
         })
         // A window that renewed while the Mac slept is checked/started after network reconnect.
         workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.wakeTask?.cancel()
-                self.timer?.invalidate()
-                self.timer = nil
-                self.nextCheck?.invalidate()
-                self.nextCheck = nil
-                self.wakeTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(20)) // let the network come back
-                    guard !Task.isCancelled, let self else { return }
-                    self.isSleeping = false
-                    self.refresh(force: false)
-                    self.scheduleRefreshTimer()
-                }
-            }
+            Task { @MainActor [weak self] in self?.handleDidWake() }
         })
         // Pause background polling when display sleeps or session locks; resume cleanly on wake/unlock.
         let pauseForScreen: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isScreenLocked = true
-                self.timer?.invalidate()
-                self.timer = nil
-            }
+            Task { @MainActor [weak self] in self?.handleScreenSleepOrLock() }
         }
         let resumeFromScreen: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isSleeping else { return }
-                let wasLocked = self.isScreenLocked
-                self.isScreenLocked = false
-                if wasLocked {
-                    self.scheduleRefreshTimer()
-                    self.refreshIfStale()
-                }
-            }
+            Task { @MainActor [weak self] in self?.handleScreenWakeOrUnlock() }
         }
         workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: pauseForScreen))
         workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: pauseForScreen))
@@ -396,6 +463,9 @@ final class UsageStore: ObservableObject {
     }
 
     deinit {
+        if let act = fastPollActivity {
+            ProcessInfo.processInfo.endActivity(act)
+        }
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -522,16 +592,42 @@ final class UsageStore: ObservableObject {
     /// Called when the panel opens: refresh if stale.
     func refreshIfStale() {
         guard let lastRefresh else { return refresh(force: false) }
-        let threshold: TimeInterval = refreshMinutes == 0 ? 15 : 60
+        let threshold: TimeInterval = refreshMinutes == 0 ? 10 : (refreshMinutes == 1 ? 45 : 60)
         if Date().timeIntervalSince(lastRefresh) > threshold { refresh(force: false) }
     }
 
-    /// Automatic refresh (`force: false`) checks open/running providers on the selected cadence
-    /// and closed providers at most once every 15 minutes (with per-account failure backoff and max-2 concurrency).
+    func accountsDueForRefresh(force: Bool, running: Set<Provider>, now: Date = Date()) -> [ConnectedAccount] {
+        let allActive = activeAccounts
+        if force { return allActive }
+        return allActive.filter { acc in
+            if let until = accountBackoffUntil[acc.id], until > now {
+                return false
+            }
+            guard let lastChecked = lastAccountCheckedAt[acc.id] else {
+                return true
+            }
+            if refreshMinutes <= 1 || isPanelOpen {
+                return true
+            }
+            if running.contains(acc.provider) {
+                return true
+            }
+            return now.timeIntervalSince(lastChecked) >= Self.closedProviderPollInterval
+        }
+    }
+
+    /// Automatic refresh (`force: false`) checks all active accounts when on `Live` / `1m` (or while the panel is open),
+    /// checks open/running providers on slower cadences, and throttles closed providers to 15 minutes on `5m+`.
     /// Manual refresh (`force: true`, triggered by the Refresh button / ⌘R) overrides all throttles and caches.
     func refresh(force: Bool = false) {
         guard !isRefreshing else { return }
-        if !force && (isSleeping || isScreenLocked) { return }
+        if force {
+            isSleeping = false
+            isScreenLocked = false
+            if timer == nil { scheduleRefreshTimer() }
+        } else if isSleeping || isScreenLocked {
+            return
+        }
 
         let now = Date()
         if force {
@@ -541,29 +637,8 @@ final class UsageStore: ObservableObject {
             accountBackoffUntil.removeAll()
         }
 
-        let allActive = activeAccounts
-        let targets: [ConnectedAccount]
-        if force {
-            targets = allActive
-        } else {
-            let running = RunningApps.activeProviders()
-            targets = allActive.filter { acc in
-                // Per-account exponential backoff for repeated failures.
-                if let until = accountBackoffUntil[acc.id], until > now {
-                    return false
-                }
-                // Always check at least once after launch when we have no report yet.
-                guard let lastChecked = lastAccountCheckedAt[acc.id] else {
-                    return true
-                }
-                // Running desktop app / CLI: check on the active refresh cadence.
-                if running.contains(acc.provider) {
-                    return true
-                }
-                // Closed on this Mac: still check once every 15 minutes in case it was used on web/another machine.
-                return now.timeIntervalSince(lastChecked) >= Self.closedProviderPollInterval
-            }
-        }
+        let running = force ? Set<Provider>() : RunningApps.activeProviders()
+        let targets = accountsDueForRefresh(force: force, running: running, now: now)
 
         guard !targets.isEmpty else { return }
 
