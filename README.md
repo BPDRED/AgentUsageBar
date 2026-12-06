@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/demo-panel-walkthrough.gif" width="420" alt="Agent Usage Bar panel walkthrough" />
+  <img src="docs/screenshots/demo-panel-walkthrough.gif" width="384" alt="Agent Usage Bar panel walkthrough" />
 </p>
 
 ---
@@ -32,16 +32,8 @@
 Live quotas sit unobtrusively in your macOS menu bar with appearance-adaptive rendering across light and dark bars. Corner dots warn when a 5-hour window is winding down, red indicators flag quotas under 30% or banked resets expiring within 6 days, and depleted slots swap cleanly to their exact reset time.
 
 <p align="center">
-  <img src="docs/screenshots/demo-menubar-states.gif" width="760" alt="Menu bar states demo" />
+  <img src="docs/screenshots/menubar-guide.png" width="760" alt="How the Agent Usage Bar menu bar label works across light/dark bars, hour dots, weekly progress bars, and warnings" />
 </p>
-
-<details>
-  <summary><strong>Full Menu Bar Anatomy &amp; Legend (Light / Dark, Hour Dots, Progress Bars &amp; Warnings)</strong></summary>
-  <br />
-  <p align="center">
-    <img src="docs/screenshots/menubar-guide.png" width="760" alt="Menu bar anatomy guide" />
-  </p>
-</details>
 
 ---
 
@@ -50,7 +42,9 @@ Live quotas sit unobtrusively in your macOS menu bar with appearance-adaptive re
 Keep extra status icons out of sight without running a separate menu bar manager app. Enabling **Hide other icons** adds a subtle `‹` divider to your menu bar that collapses any icons to its left off-screen — using [Ice's divider technique](https://github.com/jordanbaird/Ice) with zero background polling.
 
 <p align="center">
-  <img src="docs/screenshots/demo-menubar-hider.gif" width="760" alt="Built-in menu bar icon hider animation" />
+  <img src="docs/screenshots/hider-step-1-setup.png" width="760" alt="Step 1: Hold Command and drag icons left of the divider, then click it to hide" /><br />
+  <img src="docs/screenshots/hider-step-2-hidden.png" width="760" alt="Step 2: Divider widens to 10,000 pt, pushing hidden icons cleanly off-screen" /><br />
+  <img src="docs/screenshots/hider-step-3-reveal.png" width="760" alt="Step 3: Right-click or Option-click the usage bar to reveal icons, with optional auto-rehide" />
 </p>
 
 | Action | How It Works |
@@ -65,12 +59,16 @@ Keep extra status icons out of sight without running a separate menu bar manager
 
 ## Panel Views & Features
 
-| Priority Dashboard | All Usage | Settings &amp; Profiles |
-|:---:|:---:|:---:|
-| ![Priority View](docs/screenshots/panel-priority.png) | ![All Usage View](docs/screenshots/panel-all-usage.png) | ![Settings View](docs/screenshots/panel-settings.png) |
+| Priority Dashboard | All Usage |
+|:---:|:---:|
+| ![Priority View](docs/screenshots/panel-priority.png) | ![All Usage View](docs/screenshots/panel-all-usage.png) |
+
+| Settings &amp; Profiles | Add Account |
+|:---:|:---:|
+| ![Settings View](docs/screenshots/panel-settings.png) | ![Add Account View](docs/screenshots/panel-add-account.png) |
 
 - **Priority & All Usage Views** — Pin key accounts to **Priority** for a compact dashboard with weekly progress rings, drag-to-reorder handles, reset timestamps, and banked reset pills — or switch to **All Usage** for full Session, Weekly, and expandable Antigravity **Claude & GPT** buckets.
-- **Multi-Account Support** — Add multiple profiles per provider via isolated local config directories (`~/.config/agent-usage-bar/...`), label and reorder them, toggle menu bar visibility per account, or view each agent separately vs. highest available quota.
+- **Guided Multi-Account Setup** — Click `+` to open **Add Account**: pick an installed CLI (`Claude`, `Codex`, or `Antigravity`), choose a preset or unique label, and launch its isolated local config directory (`~/.config/agent-usage-bar/...`) directly from the panel. Manage visibility, ordering, renaming, and menu bar grouping per profile.
 - **Banked Reset Tracking with Daily Local Ledger** — Logs banked limit resets locally in `~/Library/Application Support/AgentUsageBar/resets-log.json`, calculating remaining expiration days offline and reconciling remotely at most once per day (or when you click Refresh / press `⌘R`). Expiring resets under 7 days highlight in red.
 - **Smart Running-App-Aware Polling** — Detects open AI desktop apps and active CLI processes with zero subprocess overhead. Running providers refresh on your chosen cadence (`30m`, `15m`, `5m`, `1m`, or `Live`), while idle providers throttle down to 15 minutes with per-account failure backoff.
 - **Auto-Start for 5-Hour Windows** — Per-account `5h` auto-start buttons can trigger the next 5-hour session automatically when one opens using that agent's own CLI, guarded against duplicate sends, macOS wake events, and retries (with `--test-autostart` dry-run verification).
