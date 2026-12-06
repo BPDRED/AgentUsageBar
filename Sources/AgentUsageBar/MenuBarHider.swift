@@ -24,7 +24,12 @@ enum StatusItemPosition {
 final class MenuBarHider {
     static let usageName = "AgentUsageBar.usage"
     static let dividerName = "AgentUsageBar.divider"
-    static let hidingLength: CGFloat = 10_000
+    /// Wide enough to push every icon left of the divider off the widest connected display
+    /// without allocating an oversized 10,000 pt Retina backing surface.
+    static var hidingLength: CGFloat {
+        let widest = NSScreen.screens.map(\.frame.width).max() ?? 1920
+        return ceil(widest) + 64
+    }
 
     var onChange: (() -> Void)?
 
@@ -39,9 +44,14 @@ final class MenuBarHider {
 
     private var divider: NSStatusItem?
     private nonisolated(unsafe) var rehideTimer: Timer?
+    private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
 
     deinit {
         rehideTimer?.invalidate()
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenObserver = nil
+        }
     }
 
     var isEnabled: Bool { divider != nil }
@@ -65,6 +75,18 @@ final class MenuBarHider {
         item.button?.action = #selector(dividerClicked)
         item.button?.toolTip = "Click to hide the icons on its left. ⌘-drag icons left of this to hide them."
         divider = item
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isHiding else { return }
+                    self.applyAppearance()
+                }
+            }
+        }
         applyAppearance()
         onChange?()
     }
@@ -72,6 +94,10 @@ final class MenuBarHider {
     func disable() {
         rehideTimer?.invalidate()
         rehideTimer = nil
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenObserver = nil
+        }
         guard let item = divider else { return }
         let position = StatusItemPosition.get(Self.dividerName)
         NSStatusBar.system.removeStatusItem(item)

@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var anchorX: CGFloat = 0
     private var anchorTopY: CGFloat = 0
     private var currentCardHeight: CGFloat = 320
+    private var currentPanelHeight: CGFloat = 320
+    private var panelShrinkWorkItem: DispatchWorkItem?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
@@ -149,42 +151,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fullFrame.maxX - panelWidth - 8
         )
         let maxAvailH = max(280, cardTopY - visibleFrame.minY - 12)
-        let hostHeight = maxAvailH
-
-        anchorX = cardX
-        anchorTopY = cardTopY
-        currentCardHeight = min(320, maxAvailH)
 
         let root = VStack(spacing: 0) {
             UsagePanel(store: store, maxPanelHeight: maxAvailH, onHeightChange: { [weak self] height in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.currentCardHeight = min(max(120, ceil(height)), maxAvailH)
+                    let targetH = min(max(120, ceil(height)), maxAvailH)
+                    self.currentCardHeight = targetH
+                    self.resizePanel(to: targetH)
                 }
             })
             Spacer(minLength: 0)
         }
-        .frame(width: hostWidth, height: hostHeight, alignment: .top)
+        .frame(width: hostWidth, alignment: .top)
 
         let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        host.autoresizingMask = [.width, .height]
+        host.wantsLayer = true
+
+        let fittedH = host.fittingSize.height
+        let initialHeight = fittedH > 120 ? min(ceil(fittedH), maxAvailH) : min(320, maxAvailH)
+        anchorX = cardX
+        anchorTopY = cardTopY
+        currentCardHeight = initialHeight
+        currentPanelHeight = initialHeight
+
         let p = FloatingPanel(
             contentRect: NSRect(
                 x: cardX,
-                y: cardTopY - hostHeight,
+                y: cardTopY - initialHeight,
                 width: hostWidth,
-                height: hostHeight
+                height: initialHeight
             ),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        p.isReleasedWhenClosed = false
         p.level = .statusBar
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
         p.isMovable = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        host.wantsLayer = true
         p.contentView = host
         panel = p
 
@@ -238,15 +248,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSRect(x: anchorX, y: anchorTopY - currentCardHeight, width: 380, height: currentCardHeight)
     }
 
+    private func resizePanel(to targetHeight: CGFloat) {
+        panelShrinkWorkItem?.cancel()
+        panelShrinkWorkItem = nil
+        guard panel != nil, abs(targetHeight - currentPanelHeight) >= 1 else { return }
+        if targetHeight > currentPanelHeight {
+            setPanelHeight(targetHeight)
+        } else {
+            // Wait for the 0.26s SwiftUI transition to finish before trimming the window height.
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.panelShrinkWorkItem = nil
+                self.setPanelHeight(targetHeight)
+            }
+            panelShrinkWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+        }
+    }
+
+    private func setPanelHeight(_ height: CGFloat) {
+        guard let panel else { return }
+        currentPanelHeight = height
+        let frame = NSRect(x: anchorX, y: anchorTopY - height, width: 380, height: height)
+        panel.setFrame(frame, display: true)
+    }
+
     /// Drop the panel's views when it closes, so nothing draws or ticks while hidden.
     private func closePanel() {
         store.isPanelOpen = false
+        panelShrinkWorkItem?.cancel()
+        panelShrinkWorkItem = nil
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
         if let o = resignObserver { NotificationCenter.default.removeObserver(o); resignObserver = nil }
         panel?.orderOut(nil)
         panel?.contentView = nil
+        panel?.close()
         panel = nil
     }
 }

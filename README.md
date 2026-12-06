@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>macOS 14+</code> &nbsp;·&nbsp; <code>SwiftUI &amp; AppKit</code> &nbsp;·&nbsp; <code>0.0% Idle CPU</code> &nbsp;·&nbsp; <code>~18 MB RAM</code> &nbsp;·&nbsp; <code>100% Local</code> &nbsp;·&nbsp; <code>Zero Permissions</code>
+  <code>macOS 14+</code> &nbsp;·&nbsp; <code>SwiftUI &amp; AppKit</code> &nbsp;·&nbsp; <code>0.0% Idle CPU</code> &nbsp;·&nbsp; <code>~12 MB RAM</code> &nbsp;·&nbsp; <code>100% Local</code> &nbsp;·&nbsp; <code>Zero Permissions</code>
 </p>
 
 <p align="center">
@@ -43,14 +43,14 @@ Keep extra status icons out of sight without running a separate menu bar manager
 
 <p align="center">
   <img src="docs/screenshots/hider-step-1-setup.png" width="760" alt="Step 1: Hold Command and drag icons left of the divider, then click it to hide" /><br />
-  <img src="docs/screenshots/hider-step-2-hidden.png" width="760" alt="Step 2: Divider widens to 10,000 pt, pushing hidden icons cleanly off-screen" /><br />
+  <img src="docs/screenshots/hider-step-2-hidden.png" width="760" alt="Step 2: Divider widens across the display width, pushing hidden icons cleanly off-screen" /><br />
   <img src="docs/screenshots/hider-step-3-reveal.png" width="760" alt="Step 3: Right-click or Option-click the usage bar to reveal icons, with optional auto-rehide" />
 </p>
 
 | Action | How It Works |
 |---|---|
 | **Add icons to hide** | Turn on **Show hidden icons / Hide other icons** in Settings (or click the footer divider button) to place `‹` in your menu bar. Then hold **`⌘`** and drag any menu bar icon **to the left of `‹`** to add it to the hidden group (`⌘`-drag it back to the right of `‹` anytime to keep it always visible). |
-| **Hide** | Click `‹` in the menu bar (or `›` in the panel footer). The divider widens to `10,000 pt`, pushing every icon to its left cleanly off-screen. |
+| **Hide** | Click `‹` in the menu bar (or `›` in the panel footer). The divider widens across the full display width, pushing every icon to its left cleanly off-screen. |
 | **Reveal** | **Right-click** or **`⌥`-click** the Agent Usage Bar menu bar item (or click `‹` in the panel footer). |
 | **Auto-rehide** | Pick `10s`, `15s`, `30s`, or `Never` in Settings to collapse hidden icons automatically after you finish using them. |
 | **Zero permissions** | Stores icon positions natively via macOS `NSStatusItem Preferred Position` defaults — no Accessibility, Screen Recording, or event taps needed. |
@@ -83,12 +83,13 @@ Built natively in SwiftUI and AppKit to stay completely quiet between checks:
 |---|---:|
 | **CPU** | `0.0%` |
 | **GPU** | `0%` |
-| **Memory (RAM)** | `~18 MB` |
+| **Memory (RAM)** | `~12 MB` *(~23 MB post-panel)* |
 | **Disk I/O** | `0 B/s` |
 | **Energy Impact** | `0.0` |
 
 - **Event-driven menu bar scheduling** — Arms a single one-shot timer for the next real visual boundary (countdown minute tick, hour-dot transition, day rollover, or midnight) instead of polling every 60 seconds.
 - **Pre-rendered appearance-adaptive 2x sRGB bitmaps** — Draws light and dark status bar images once per state change with snapshot equality checks, avoiding CoreUI redraw loops and KVO overhead.
+- **Lazy panel allocation & tight backing sizing** — Creates the SwiftUI panel only while open, sizes the window tightly to the card height, releases its backing store on close, and sizes the menu bar hider spacer to the active display width.
 - **14-day CLI path & plan caches + daily ledger** — Caches resolved executable paths, Node tool folders, and Antigravity plan metadata across launches (bypassed immediately on manual `⌘R` refresh) and skips redundant banked-reset API calls.
 
 ---
