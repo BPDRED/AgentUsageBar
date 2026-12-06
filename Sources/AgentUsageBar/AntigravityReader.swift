@@ -36,17 +36,18 @@ enum AntigravityReader {
             }
     }
 
-    static func read(home: String = NSHomeDirectory(), sandboxHome: String? = nil) async -> ProviderReport {
+    static func read(home: String = NSHomeDirectory(), sandboxHome: String? = nil,
+                     forceMetadata: Bool = false) async -> ProviderReport {
         guard FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
                 || FileManager.default.fileExists(atPath: home + "/.gemini/antigravity") else {
             return .failed(.antigravity, "Antigravity isn't installed.")
         }
         // First choice: the Antigravity CLI, which works with the app closed.
         var cliProblem: String?
-        if let agy = cliExecutable(home: home) {
+        if let agy = cliExecutable(home: home, forceRescan: forceMetadata) {
             switch await runBlocking({ readCLI(agy, home: home, sandboxHome: sandboxHome) }) {
             case .success(var report):
-                if sandboxHome == nil { report.plan = await currentPlan(home: home) }
+                if sandboxHome == nil { report.plan = await currentPlan(home: home, force: forceMetadata) }
                 return report
             case .failure(let problem): cliProblem = problem
             }
@@ -154,6 +155,9 @@ enum AntigravityReader {
     /// from the app's local server while Antigravity is open, and is
     /// remembered for when it's closed. No tokens are read.
     static let planKey = "antigravity.plan"
+    static let planFetchedAtKey = "antigravity.planFetchedAt.v1"
+    /// Multi-week cache (14 days) for Antigravity plan metadata; manual Refresh overrides.
+    static let planCacheTTL: TimeInterval = 14 * 86_400
 
     static func planName(_ planInfo: [String: Any]?) -> String? {
         if let name = planInfo?["planName"] as? String, !name.isEmpty { return name }
@@ -161,16 +165,31 @@ enum AntigravityReader {
         return tier.replacingOccurrences(of: "TEAMS_TIER_", with: "").replacingOccurrences(of: "_", with: " ").capitalized
     }
 
-    static func currentPlan(home: String) async -> String? {
+    static func currentPlan(home: String, force: Bool = false) async -> String? {
+        let now = Date().timeIntervalSince1970
+        let cached = UserDefaults.standard.string(forKey: planKey)
+        let fetchedAt = UserDefaults.standard.double(forKey: planFetchedAtKey)
+        if !force, let cached, !cached.isEmpty, fetchedAt > 0, now - fetchedAt < planCacheTTL {
+            return cached
+        }
         for hub in hubs(home: home) {
             if case .success(let json) = await status(hub),
                let info = ((json["userStatus"] as? [String: Any])?["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any],
                let plan = planName(info) {
-                UserDefaults.standard.set(plan, forKey: planKey)
+                if plan != cached {
+                    UserDefaults.standard.set(plan, forKey: planKey)
+                }
+                UserDefaults.standard.set(now, forKey: planFetchedAtKey)
                 return plan
             }
         }
-        return UserDefaults.standard.string(forKey: planKey)
+        if let cached, !cached.isEmpty {
+            if fetchedAt == 0 {
+                UserDefaults.standard.set(now, forKey: planFetchedAtKey)
+            }
+            return cached
+        }
+        return nil
     }
 
     static func baseName(_ label: String) -> String {

@@ -11,12 +11,14 @@ import Foundation
 enum CodexReader {
     static let timeout: TimeInterval = 20
 
-    static func executable(home: String) -> URL? {
-        let apps = ["/Applications/Codex.app", "/Applications/ChatGPT.app",
-                    home + "/Applications/Codex.app", home + "/Applications/ChatGPT.app"]
-        let bundled = apps.flatMap { [$0 + "/Contents/Resources/codex-cli/bin/codex", $0 + "/Contents/Resources/codex"] }
-        let folders = [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + Executables.toolFolders(home: home)
-        return Executables.first(bundled + folders.map { $0 + "/codex" })
+    static func executable(home: String, forceRescan: Bool = false) -> URL? {
+        Executables.cachedExecutable(key: "codex.\(home)", forceRescan: forceRescan) {
+            let apps = ["/Applications/Codex.app", "/Applications/ChatGPT.app",
+                        home + "/Applications/Codex.app", home + "/Applications/ChatGPT.app"]
+            let bundled = apps.flatMap { [$0 + "/Contents/Resources/codex-cli/bin/codex", $0 + "/Contents/Resources/codex"] }
+            let folders = [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] + Executables.toolFolders(home: home, forceRescan: forceRescan)
+            return Executables.first(bundled + folders.map { $0 + "/codex" })
+        }
     }
 
     static func environment(for executable: URL, home: String, codexHome: String? = nil) -> [String: String] {
@@ -31,8 +33,8 @@ enum CodexReader {
         return env
     }
 
-    static func read(home: String = NSHomeDirectory(), codexHome: String? = nil) -> ProviderReport {
-        guard let exe = executable(home: home) else {
+    static func read(home: String = NSHomeDirectory(), codexHome: String? = nil, forceRescan: Bool = false) -> ProviderReport {
+        guard let exe = executable(home: home, forceRescan: forceRescan) else {
             return .failed(.codex, "Codex not found. Install the Codex CLI or the ChatGPT/Codex app.")
         }
         guard let channel = LineChannel(executable: exe, arguments: ["-c", "features.plugins=false", "app-server"],
@@ -123,7 +125,10 @@ enum CodexReader {
             .sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
             // The account can report more than it lists.
             while resets.count < count { resets.append(BankedReset(title: "Full reset", expiresAt: nil)) }
-            report.bankedResets = resets
+            ResetLedger.reconcile(provider: .codex, fresh: resets, now: now)
+            report.bankedResets = ResetLedger.activeResets(provider: .codex, now: now)
+        } else {
+            report.bankedResets = ResetLedger.activeResets(provider: .codex, now: now)
         }
         if report.windows.isEmpty { report.problem = "Codex answered without limits." }
         return report

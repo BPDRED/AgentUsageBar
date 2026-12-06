@@ -3,6 +3,35 @@ import ServiceManagement
 import SwiftUI
 
 enum Format {
+    private static let lock = NSLock()
+    private static var observersInstalled = false
+    private static var clockSameDayFormatter: DateFormatter?
+    private static var clockWeekFormatter: DateFormatter?
+    private static var clockDateFormatter: DateFormatter?
+    private static var shortClockSameDayFormatter: DateFormatter?
+    private static var shortClockOtherDayFormatter: DateFormatter?
+    private static var dayFormatter: DateFormatter?
+    private static var resetDateShortFormatter: DateFormatter?
+    private static var relativeDateFormatter: RelativeDateTimeFormatter?
+
+    private static func installObserversIfNeededLocked() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let clear: (Notification) -> Void = { _ in
+            lock.withLock {
+                clockSameDayFormatter = nil
+                clockWeekFormatter = nil
+                clockDateFormatter = nil
+                shortClockSameDayFormatter = nil
+                shortClockOtherDayFormatter = nil
+                dayFormatter = nil
+                relativeDateFormatter = nil
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: nil, using: clear)
+        NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil, using: clear)
+    }
+
     static func countdown(to date: Date, now: Date = Date()) -> String {
         let seconds = max(0, Int(date.timeIntervalSince(now)))
         let days = seconds / 86_400, hours = seconds % 86_400 / 3600, minutes = seconds % 3600 / 60
@@ -12,45 +41,119 @@ enum Format {
     }
 
     static func clock(_ date: Date, now: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = .current
-        if Calendar.current.isDate(date, inSameDayAs: now) {
-            formatter.setLocalizedDateFormatFromTemplate("jmm")
-            return formatter.string(from: date)
+        lock.withLock {
+            installObserversIfNeededLocked()
+            if Calendar.autoupdatingCurrent.isDate(date, inSameDayAs: now) {
+                let f = clockSameDayFormatter ?? {
+                    let df = DateFormatter()
+                    df.locale = .autoupdatingCurrent
+                    df.timeZone = .autoupdatingCurrent
+                    df.setLocalizedDateFormatFromTemplate("jmm")
+                    clockSameDayFormatter = df
+                    return df
+                }()
+                return f.string(from: date)
+            }
+            if date.timeIntervalSince(now) < 6 * 86_400 {
+                let f = clockWeekFormatter ?? {
+                    let df = DateFormatter()
+                    df.locale = .autoupdatingCurrent
+                    df.timeZone = .autoupdatingCurrent
+                    df.setLocalizedDateFormatFromTemplate("EEE jmm")
+                    clockWeekFormatter = df
+                    return df
+                }()
+                return f.string(from: date)
+            }
+            let f = clockDateFormatter ?? {
+                let df = DateFormatter()
+                df.locale = .autoupdatingCurrent
+                df.timeZone = .autoupdatingCurrent
+                df.setLocalizedDateFormatFromTemplate("MMM d jmm")
+                clockDateFormatter = df
+                return df
+            }()
+            return f.string(from: date)
         }
-        formatter.setLocalizedDateFormatFromTemplate(date.timeIntervalSince(now) < 6 * 86_400 ? "EEE jmm" : "MMM d jmm")
-        return formatter.string(from: date)
     }
 
     static func shortClock(_ date: Date, now: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = .current
-        formatter.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "EEE HH:mm"
-        return formatter.string(from: date)
+        lock.withLock {
+            installObserversIfNeededLocked()
+            if Calendar.autoupdatingCurrent.isDate(date, inSameDayAs: now) {
+                let f = shortClockSameDayFormatter ?? {
+                    let df = DateFormatter()
+                    df.locale = .autoupdatingCurrent
+                    df.timeZone = .autoupdatingCurrent
+                    df.dateFormat = "HH:mm"
+                    shortClockSameDayFormatter = df
+                    return df
+                }()
+                return f.string(from: date)
+            }
+            let f = shortClockOtherDayFormatter ?? {
+                let df = DateFormatter()
+                df.locale = .autoupdatingCurrent
+                df.timeZone = .autoupdatingCurrent
+                df.dateFormat = "EEE HH:mm"
+                shortClockOtherDayFormatter = df
+                return df
+            }()
+            return f.string(from: date)
+        }
     }
 
     static func day(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.setLocalizedDateFormatFromTemplate("MMM d")
-        return formatter.string(from: date)
+        lock.withLock {
+            installObserversIfNeededLocked()
+            let f = dayFormatter ?? {
+                let df = DateFormatter()
+                df.locale = .autoupdatingCurrent
+                df.timeZone = .autoupdatingCurrent
+                df.setLocalizedDateFormatFromTemplate("MMM d")
+                dayFormatter = df
+                return df
+            }()
+            return f.string(from: date)
+        }
     }
 
     static func resetDateShort(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "dd/MM · HH'h'mm"
-        return formatter.string(from: date)
+        lock.withLock {
+            let f = resetDateShortFormatter ?? {
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.timeZone = .autoupdatingCurrent
+                df.dateFormat = "dd/MM · HH'h'mm"
+                resetDateShortFormatter = df
+                return df
+            }()
+            return f.string(from: date)
+        }
     }
 
     static func relative(_ date: Date, now: Date = Date()) -> String {
-        if now.timeIntervalSince(date) > 20 * 3600 {
-            let formatter = DateFormatter()
-            formatter.setLocalizedDateFormatFromTemplate("MMM d jmm")
-            return "on " + formatter.string(from: date)
+        lock.withLock {
+            installObserversIfNeededLocked()
+            if now.timeIntervalSince(date) > 20 * 3600 {
+                let f = clockDateFormatter ?? {
+                    let df = DateFormatter()
+                    df.locale = .autoupdatingCurrent
+                    df.timeZone = .autoupdatingCurrent
+                    df.setLocalizedDateFormatFromTemplate("MMM d jmm")
+                    clockDateFormatter = df
+                    return df
+                }()
+                return "on " + f.string(from: date)
+            }
+            let f = relativeDateFormatter ?? {
+                let rf = RelativeDateTimeFormatter()
+                rf.unitsStyle = .full
+                relativeDateFormatter = rf
+                return rf
+            }()
+            return f.localizedString(for: date, relativeTo: now)
         }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: now)
     }
 }
 
@@ -66,18 +169,18 @@ struct MenuBarBankedAlert: Equatable {
     let days: Int
 }
 
+/// Quantized, pixel-exact menu bar representation so equal visual states compare equal.
 struct MenuBarAgentSegment: Equatable {
     let provider: Provider
     let accountLabel: String?
     let hasData: Bool
-    let fiveUsed: Double
-    let weekLeft: Double?
-    let sessionHoursLeft: Double?
-    let weekDaysLeft: Double?
-    let depletedClockText: String?
-    let depletedRemainingText: String?
-    let showRemaining: Bool
-    let depletedTimeMode: DepletedTimeMode
+    let isDepleted: Bool
+    let shownPercent: Int       // 0...100
+    let isRedPercent: Bool      // fiveLeft < 30
+    let weekLeftPct: Int?       // quantized 0...100 (or nil)
+    let hourDotBand: Int        // 0 = none, 1 = blue (2h), 2 = green (1h)
+    let weekDaysWarning: Int?   // 1...3 when weekLeft >= 60 and daysLeft <= 3, else nil
+    let depletedText: String?   // computed only when isDepleted, for active depletedTimeMode
 }
 
 struct MenuBarSnapshot: Equatable {
@@ -115,18 +218,37 @@ final class UsageStore: ObservableObject {
 
     /// What auto-start last did per agent, shown on its card.
     @Published private(set) var autoStartStatus: [Provider: String] = [:]
-    /// When each window (by window id) was last started by this app; kept across launches.
+    /// Cached in memory to avoid repeated UserDefaults dictionary allocations on hot paths.
+    private var cachedLastStarts: [String: Date] = [:]
     private var lastStarts: [String: Date] {
-        get {
-            let raw = UserDefaults.standard.dictionary(forKey: "autoStart.lastStarts") as? [String: Double] ?? [:]
-            return raw.mapValues { Date(timeIntervalSince1970: $0) }
+        get { cachedLastStarts }
+        set {
+            guard newValue != cachedLastStarts else { return }
+            cachedLastStarts = newValue
+            UserDefaults.standard.set(newValue.mapValues(\.timeIntervalSince1970), forKey: "autoStart.lastStarts")
         }
-        set { UserDefaults.standard.set(newValue.mapValues(\.timeIntervalSince1970), forKey: "autoStart.lastStarts") }
     }
+    /// Per-account 5-hour depleted lockout timestamp: once an account hits 0% left,
+    /// it stays grayed out until `resetsAt` ends or a reset restores substantial quota (>= 50% left),
+    /// preventing 1% API fluctuations (e.g. Antigravity ticking 0% -> 1%) from breaking the grayed timeout state.
+    private static let depletedLockoutStorageKey = "depletedLockoutUntil.v1"
+    private var depletedLockoutUntil: [String: Date] = [:]
     /// Failed attempts back off, so a missing sign-in isn't retried every refresh.
     private var lastFailures: [String: Date] = [:]
     private var starting: Set<String> = []
     private var nextCheck: Timer?
+    private var lastAccountCheckedAt: [String: Date] = [:]
+    private var accountFailureCounts: [String: Int] = [:]
+    private var accountBackoffUntil: [String: Date] = [:]
+    private static let closedProviderPollInterval: TimeInterval = 15 * 60
+    private nonisolated static let maxConcurrentFetches = 2
+    var isPanelOpen = false {
+        didSet {
+            if isPanelOpen != oldValue, !isSleeping, !isScreenLocked {
+                scheduleRefreshTimer()
+            }
+        }
+    }
 
     // MARK: Hiding other menu bar icons
 
@@ -182,28 +304,41 @@ final class UsageStore: ObservableObject {
     private func scheduleRefreshTimer() {
         timer?.invalidate()
         timer = nil
-        guard !isSleeping else { return }
+        guard !isSleeping, !isScreenLocked else { return }
         let interval: TimeInterval = refreshMinutes == 0 ? 30 : TimeInterval(max(1, refreshMinutes)) * 60
         let tolerance: TimeInterval = refreshMinutes == 0 ? 5 : (refreshMinutes == 1 ? 10 : 60)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.refresh(force: false) }
         }
         timer?.tolerance = tolerance
     }
     private var timer: Timer?
     private var wakeTask: Task<Void, Never>?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var isSleeping = false
+    private var isScreenLocked = false
     private let runsAutoStart: Bool
 
     init(runsAutoStart: Bool = true) {
         self.runsAutoStart = runsAutoStart
         pinnedAccountIds = UserDefaults.standard.stringArray(forKey: Self.pinnedStorageKey) ?? []
+        cachedRemovedDefaults = Set(UserDefaults.standard.stringArray(forKey: Self.removedDefaultsStorageKey) ?? [])
+        cachedDisabledAutoStart = Set(UserDefaults.standard.stringArray(forKey: Self.disabledAutoStartAccountsKey) ?? [])
+        cachedHiddenAccounts = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenStorageKey) ?? [])
+        let rawStarts = UserDefaults.standard.dictionary(forKey: "autoStart.lastStarts") as? [String: Double] ?? [:]
+        cachedLastStarts = rawStarts.mapValues { Date(timeIntervalSince1970: $0) }
+        let rawLockouts = UserDefaults.standard.dictionary(forKey: Self.depletedLockoutStorageKey) as? [String: Double] ?? [:]
+        let now = Date()
+        depletedLockoutUntil = rawLockouts.compactMapValues { ts in
+            let d = Date(timeIntervalSince1970: ts)
+            return d > now ? d : nil
+        }
         syncConnectedAccounts()
         scheduleRefreshTimer()
+        let wsnc = NSWorkspace.shared.notificationCenter
         // Pause background refresh & auto-start timers across Mac sleep so an expired
         // token refresh does not fire before Wi-Fi reconnects on wake.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil,
-                                                          queue: .main) { [weak self] _ in
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSleeping = true
@@ -214,10 +349,9 @@ final class UsageStore: ObservableObject {
                 self.nextCheck?.invalidate()
                 self.nextCheck = nil
             }
-        }
+        })
         // A window that renewed while the Mac slept is checked/started after network reconnect.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
-                                                          queue: .main) { [weak self] _ in
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.wakeTask?.cancel()
@@ -229,12 +363,42 @@ final class UsageStore: ObservableObject {
                     try? await Task.sleep(for: .seconds(20)) // let the network come back
                     guard !Task.isCancelled, let self else { return }
                     self.isSleeping = false
-                    self.refresh()
+                    self.refresh(force: false)
                     self.scheduleRefreshTimer()
                 }
             }
+        })
+        // Pause background polling when display sleeps or session locks; resume cleanly on wake/unlock.
+        let pauseForScreen: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScreenLocked = true
+                self.timer?.invalidate()
+                self.timer = nil
+            }
         }
-        refresh()
+        let resumeFromScreen: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isSleeping else { return }
+                let wasLocked = self.isScreenLocked
+                self.isScreenLocked = false
+                if wasLocked {
+                    self.scheduleRefreshTimer()
+                    self.refreshIfStale()
+                }
+            }
+        }
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: pauseForScreen))
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: pauseForScreen))
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: resumeFromScreen))
+        workspaceObservers.append(wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main, using: resumeFromScreen))
+        refresh(force: false)
+    }
+
+    deinit {
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
     }
 
     // MARK: Auto-start of the 5-hour window
@@ -262,6 +426,13 @@ final class UsageStore: ObservableObject {
     var testMode = false
     /// When the next scheduled check fires (for the self-test).
     private(set) var nextCheckDate: Date?
+
+    /// Self-test only: clears in-memory and persisted auto-start history.
+    func resetAutoStartHistoryForTest() {
+        lastStarts = [:]
+        lastFailures.removeAll()
+        starting.removeAll()
+    }
 
     /// Self-test only: use these readings and evaluate once, as of `now`.
     func evaluateForTest(_ fake: [ProviderReport], now: Date) {
@@ -295,9 +466,11 @@ final class UsageStore: ObservableObject {
         nextCheck?.invalidate()
         nextCheckDate = next.map { $0.addingTimeInterval(15) }
         if let next, !testMode, !isSleeping {
-            nextCheck = Timer.scheduledTimer(withTimeInterval: max(15, next.timeIntervalSinceNow + 15), repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+            let t = Timer.scheduledTimer(withTimeInterval: max(15, next.timeIntervalSinceNow + 15), repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.refresh(force: false) }
             }
+            t.tolerance = 10
+            nextCheck = t
         }
     }
 
@@ -318,7 +491,8 @@ final class UsageStore: ObservableObject {
                 // Read the new reset time once the account has counted the message.
                 guard runsAutoStart, !testMode else { return }
                 try? await Task.sleep(for: .seconds(45))
-                refresh()
+                guard !isSleeping, !isScreenLocked else { return }
+                refresh(force: false)
             case .failure(let problem):
                 lastFailures[windowID] = Date()
                 autoStartStatus[provider] = "Auto-start: \(problem)"
@@ -347,29 +521,150 @@ final class UsageStore: ObservableObject {
 
     /// Called when the panel opens: refresh if stale.
     func refreshIfStale() {
-        guard let lastRefresh else { return refresh() }
+        guard let lastRefresh else { return refresh(force: false) }
         let threshold: TimeInterval = refreshMinutes == 0 ? 15 : 60
-        if Date().timeIntervalSince(lastRefresh) > threshold { refresh() }
+        if Date().timeIntervalSince(lastRefresh) > threshold { refresh(force: false) }
     }
 
-    func refresh() {
+    /// Automatic refresh (`force: false`) checks open/running providers on the selected cadence
+    /// and closed providers at most once every 15 minutes (with per-account failure backoff and max-2 concurrency).
+    /// Manual refresh (`force: true`, triggered by the Refresh button / ⌘R) overrides all throttles and caches.
+    func refresh(force: Bool = false) {
         guard !isRefreshing else { return }
-        syncConnectedAccounts()
+        if !force && (isSleeping || isScreenLocked) { return }
+
+        let now = Date()
+        if force {
+            Executables.invalidateCache()
+            syncConnectedAccounts()
+            accountFailureCounts.removeAll()
+            accountBackoffUntil.removeAll()
+        }
+
+        let allActive = activeAccounts
+        let targets: [ConnectedAccount]
+        if force {
+            targets = allActive
+        } else {
+            let running = RunningApps.activeProviders()
+            targets = allActive.filter { acc in
+                // Per-account exponential backoff for repeated failures.
+                if let until = accountBackoffUntil[acc.id], until > now {
+                    return false
+                }
+                // Always check at least once after launch when we have no report yet.
+                guard let lastChecked = lastAccountCheckedAt[acc.id] else {
+                    return true
+                }
+                // Running desktop app / CLI: check on the active refresh cadence.
+                if running.contains(acc.provider) {
+                    return true
+                }
+                // Closed on this Mac: still check once every 15 minutes in case it was used on web/another machine.
+                return now.timeIntervalSince(lastChecked) >= Self.closedProviderPollInterval
+            }
+        }
+
+        guard !targets.isEmpty else { return }
+
         isRefreshing = true
-        let targets = activeAccounts
+        let forceResets = force
+        let forceMetadata = force
         Task {
-            let fresh = await Self.fetchAccounts(targets)
+            let fresh = await Self.fetchAccounts(targets, forceResets: forceResets, forceMetadata: forceMetadata)
+            let finishedAt = Date()
             var nextAccountReports = accountReports
+            var lockoutsChanged = false
             for (account, report) in fresh {
-                nextAccountReports[account.id] = report
+                lastAccountCheckedAt[account.id] = finishedAt
+                if report.windows.isEmpty && report.problem != nil {
+                    let count = (accountFailureCounts[account.id] ?? 0) + 1
+                    accountFailureCounts[account.id] = count
+                    let backoffSeconds: TimeInterval = min(30 * 60, count == 1 ? 120 : (count == 2 ? 300 : 900))
+                    accountBackoffUntil[account.id] = finishedAt.addingTimeInterval(backoffSeconds)
+                    // Keep prior good windows on transient failure when we already have data.
+                    if nextAccountReports[account.id] == nil {
+                        nextAccountReports[account.id] = report
+                    }
+                } else {
+                    accountFailureCounts[account.id] = 0
+                    accountBackoffUntil.removeValue(forKey: account.id)
+                    nextAccountReports[account.id] = report
+                    if updateDepletedLockout(accountId: account.id, report: report, now: finishedAt) {
+                        lockoutsChanged = true
+                    }
+                }
+            }
+            if lockoutsChanged {
+                persistDepletedLockouts()
             }
             let validIds = Set(accounts.map(\.id))
             accountReports = nextAccountReports.filter { validIds.contains($0.key) }
             rebuildProviderReports()
-            lastRefresh = Date()
+            lastRefresh = finishedAt
             isRefreshing = false
             evaluateAutoStart()
         }
+    }
+
+    private func persistDepletedLockouts() {
+        let now = Date()
+        let active = depletedLockoutUntil.filter { $0.value > now }
+        depletedLockoutUntil = active
+        UserDefaults.standard.set(active.mapValues(\.timeIntervalSince1970), forKey: Self.depletedLockoutStorageKey)
+    }
+
+    /// Maintains 5-hour depleted lockout hysteresis so small API fluctuations (e.g. Antigravity
+    /// ticking up by 1% from 0% left -> 1% left during a 5-hour waiting window) stay grayed out
+    /// until `resetsAt` passes or a reset is used (remaining jumps >= 50%).
+    @discardableResult
+    func updateDepletedLockout(accountId: String, report: ProviderReport, now: Date = Date()) -> Bool {
+        let session = report.sessionWindow(showAgyThirdParty: showAgyThirdParty)
+        let prev = depletedLockoutUntil[accountId]
+        var next = prev
+
+        if let s = session, s.usedPercent >= 99.5, let resets = s.resetsAt, resets > now {
+            next = resets
+        } else if let lockedUntil = prev {
+            if now >= lockedUntil {
+                next = nil
+            } else if let s = session {
+                let remaining = max(0.0, min(100.0, 100.0 - s.usedPercent))
+                let advancedWindow = s.resetsAt.map { $0.timeIntervalSince(lockedUntil) > 300 } ?? false
+                if remaining >= 50.0 || advancedWindow {
+                    // A reset was used or a new 5-hour window started.
+                    next = nil
+                }
+            }
+        }
+
+        if next != prev {
+            if let next {
+                depletedLockoutUntil[accountId] = next
+            } else {
+                depletedLockoutUntil.removeValue(forKey: accountId)
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Returns whether an account's 5-hour session should be treated as depleted (grayed out),
+    /// honoring active 5-hour lockout hysteresis.
+    func effectiveSessionDepletion(for accountId: String, session: UsageWindow?, now: Date = Date()) -> (isDepleted: Bool, resetsAt: Date?) {
+        if let lockedUntil = depletedLockoutUntil[accountId] {
+            if now < lockedUntil {
+                if let s = session, (100.0 - s.usedPercent) >= 50.0 {
+                    // Quota jumped up via reset; not depleted.
+                    return (false, s.resetsAt)
+                }
+                return (true, session?.resetsAt ?? lockedUntil)
+            }
+        }
+        if let s = session, s.usedPercent >= 99.5 {
+            return (true, s.resetsAt)
+        }
+        return (false, session?.resetsAt)
     }
 
     private func rebuildProviderReports() {
@@ -383,24 +678,47 @@ final class UsageStore: ObservableObject {
         reports = next
     }
 
-    nonisolated static func fetchAccounts(_ accounts: [ConnectedAccount]) async -> [(ConnectedAccount, ProviderReport)] {
-        await withTaskGroup(of: (ConnectedAccount, ProviderReport).self) { group in
-            for account in accounts {
+    nonisolated static func fetchAccounts(_ accounts: [ConnectedAccount],
+                                          forceResets: Bool = false,
+                                          forceMetadata: Bool = false) async -> [(ConnectedAccount, ProviderReport)] {
+        guard !accounts.isEmpty else { return [] }
+        return await withTaskGroup(of: (ConnectedAccount, ProviderReport).self) { group in
+            var results: [(ConnectedAccount, ProviderReport)] = []
+            results.reserveCapacity(accounts.count)
+            var index = 0
+
+            func enqueue(_ account: ConnectedAccount) {
                 group.addTask {
                     let report: ProviderReport
                     switch account.provider {
                     case .claude:
-                        report = await runBlocking { ClaudeReader.read(configDir: account.sandboxDir) }
+                        report = await runBlocking {
+                            ClaudeReader.read(configDir: account.sandboxDir, forceResets: forceResets, forceRescan: forceMetadata)
+                        }
                     case .codex:
-                        report = await runBlocking { CodexReader.read(codexHome: account.sandboxDir) }
+                        report = await runBlocking {
+                            CodexReader.read(codexHome: account.sandboxDir, forceRescan: forceMetadata)
+                        }
                     case .antigravity:
-                        report = await AntigravityReader.read(sandboxHome: account.sandboxDir)
+                        report = await AntigravityReader.read(sandboxHome: account.sandboxDir, forceMetadata: forceMetadata)
                     }
                     return (account, report)
                 }
             }
-            var results: [(ConnectedAccount, ProviderReport)] = []
-            for await item in group { results.append(item) }
+
+            let initial = min(maxConcurrentFetches, accounts.count)
+            while index < initial {
+                enqueue(accounts[index])
+                index += 1
+            }
+
+            for await item in group {
+                results.append(item)
+                if index < accounts.count {
+                    enqueue(accounts[index])
+                    index += 1
+                }
+            }
             return results
         }
     }
@@ -515,19 +833,56 @@ final class UsageStore: ObservableObject {
             let rep = report(for: acc)
             let session = rep?.sessionWindow(showAgyThirdParty: showAgyThirdParty)
             let weekly = rep?.weeklyWindow(showAgyThirdParty: showAgyThirdParty)
-            let fiveUsed = session?.usedPercent ?? 0
             let hasData = session != nil
-            let weekLeft = weekly.map { max(0.0, min(100.0, 100.0 - $0.usedPercent)) }
-            let sessionHoursLeft = session?.resetsAt.flatMap { resets -> Double? in
+            let fiveUsed = session?.usedPercent ?? 0
+            let depletion = effectiveSessionDepletion(for: acc.id, session: session, now: now)
+            let isDepleted = hasData && depletion.isDepleted
+
+            let rawPct = max(0.0, min(100.0, showRemaining ? 100.0 - fiveUsed : fiveUsed))
+            let shownPercent = Int(rawPct.rounded())
+            let fiveLeft = Int(max(0.0, min(100.0, 100.0 - fiveUsed)).rounded())
+            let isRedPercent = fiveLeft < 30
+
+            let weekLeftVal = weekly.map { max(0.0, min(100.0, 100.0 - $0.usedPercent)) }
+            let weekLeftPct = weekLeftVal.map { Int($0.rounded()) }
+
+            let hourDotBand: Int
+            if let resets = depletion.resetsAt {
                 let hours = resets.timeIntervalSince(now) / 3600
-                return hours > 0 ? hours : nil
+                if hours > 0 {
+                    let h = Int(ceil(hours))
+                    hourDotBand = h >= 3 ? 0 : (h == 2 ? 1 : 2)
+                } else {
+                    hourDotBand = 0
+                }
+            } else {
+                hourDotBand = 0
             }
-            let weekDaysLeft = weekly?.resetsAt.flatMap { resets -> Double? in
-                let days = resets.timeIntervalSince(now) / 86_400
-                return days > 0 ? days : nil
+
+            let weekDaysWarning: Int?
+            if !isDepleted, let wLeft = weekLeftVal, wLeft >= 60, let wResets = weekly?.resetsAt {
+                let days = wResets.timeIntervalSince(now) / 86_400
+                if days > 0 && days <= 3 {
+                    weekDaysWarning = min(3, max(1, Int(ceil(days))))
+                } else {
+                    weekDaysWarning = nil
+                }
+            } else {
+                weekDaysWarning = nil
             }
-            let depletedClockText = session?.resetsAt.map { Format.shortClock($0, now: now) }
-            let depletedRemainingText = session?.resetsAt.map { Format.countdown(to: $0, now: now) }
+
+            let depletedText: String?
+            if isDepleted {
+                if let resets = depletion.resetsAt {
+                    depletedText = depletedTimeMode == .remaining
+                        ? Format.countdown(to: resets, now: now)
+                        : Format.shortClock(resets, now: now)
+                } else {
+                    depletedText = "0%"
+                }
+            } else {
+                depletedText = nil
+            }
 
             let trimmedLbl = acc.label.trimmingCharacters(in: .whitespaces)
             let showMbLabel = showAccountLabels && (pinnedCounts[acc.provider] ?? 0) > 1 && !trimmedLbl.isEmpty
@@ -536,18 +891,84 @@ final class UsageStore: ObservableObject {
                 provider: acc.provider,
                 accountLabel: showMbLabel ? trimmedLbl : nil,
                 hasData: hasData,
-                fiveUsed: fiveUsed,
-                weekLeft: weekLeft,
-                sessionHoursLeft: sessionHoursLeft,
-                weekDaysLeft: weekDaysLeft,
-                depletedClockText: depletedClockText,
-                depletedRemainingText: depletedRemainingText,
-                showRemaining: showRemaining,
-                depletedTimeMode: depletedTimeMode
+                isDepleted: isDepleted,
+                shownPercent: shownPercent,
+                isRedPercent: isRedPercent,
+                weekLeftPct: weekLeftPct,
+                hourDotBand: hourDotBand,
+                weekDaysWarning: weekDaysWarning,
+                depletedText: depletedText
             ))
         }
 
         return MenuBarSnapshot(alerts: alerts, segments: segments)
+    }
+
+    /// Computes the exact earliest future timestamp when any visible menu bar element
+    /// (countdown minute tick, hour-dot boundary, weekly day badge, banked-reset day, or midnight)
+    /// could change, so the app sleeps instead of waking every 60 seconds unconditionally.
+    func nextMenuBarTransitionDate(now: Date = Date()) -> Date? {
+        var soonest: Date?
+        func consider(_ date: Date?) {
+            guard let date, date > now else { return }
+            if let current = soonest {
+                if date < current { soonest = date }
+            } else {
+                soonest = date
+            }
+        }
+
+        // Urgent banked-reset day boundaries across active accounts.
+        for acc in activeAccounts {
+            guard let rep = report(for: acc) else { continue }
+            for reset in rep.bankedResets {
+                guard let exp = reset.expiresAt, exp > now else { continue }
+                let remainingDays = exp.timeIntervalSince(now) / 86_400
+                if remainingDays < 7 {
+                    let nextWholeDay = max(0, Int(floor(remainingDays)))
+                    consider(exp.addingTimeInterval(-Double(nextWholeDay) * 86_400))
+                } else {
+                    consider(exp.addingTimeInterval(-6 * 86_400))
+                }
+            }
+        }
+
+        let pinned = pinnedAccounts
+        let cal = Calendar.autoupdatingCurrent
+        let nextMidnight = cal.nextDate(after: now, matching: DateComponents(hour: 0, minute: 0, second: 1), matchingPolicy: .nextTime)
+
+        for acc in pinned {
+            let rep = report(for: acc)
+            let session = rep?.sessionWindow(showAgyThirdParty: showAgyThirdParty)
+            let weekly = rep?.weeklyWindow(showAgyThirdParty: showAgyThirdParty)
+            let depletion = effectiveSessionDepletion(for: acc.id, session: session, now: now)
+
+            if let resets = depletion.resetsAt, resets > now {
+                consider(resets)
+                // Hour-dot thresholds: 2h left (band 0->1), 1h left (band 1->2).
+                consider(resets.addingTimeInterval(-2 * 3600))
+                consider(resets.addingTimeInterval(-1 * 3600))
+
+                if depletion.isDepleted {
+                    if depletedTimeMode == .remaining {
+                        // Align to next 60s countdown boundary.
+                        consider(now.addingTimeInterval(60))
+                    } else if !cal.isDate(resets, inSameDayAs: now) {
+                        // `EEE HH:mm` becomes `HH:mm` at midnight.
+                        consider(nextMidnight)
+                    }
+                }
+            }
+
+            if let wResets = weekly?.resetsAt, wResets > now {
+                consider(wResets)
+                for d in 1...3 {
+                    consider(wResets.addingTimeInterval(-Double(d) * 86_400))
+                }
+            }
+        }
+
+        return soonest
     }
 
     private func reportsForProvider(_ provider: Provider) -> [ProviderReport] {
@@ -577,15 +998,23 @@ final class UsageStore: ObservableObject {
     private static let pinnedStorageKey = "pinnedAccounts.v1"
     private static let disabledAutoStartAccountsKey = "autoStart.disabledAccounts.v1"
 
+    private var cachedRemovedDefaults: Set<String> = []
     private var removedDefaultAccounts: Set<String> {
-        get { Set(UserDefaults.standard.stringArray(forKey: Self.removedDefaultsStorageKey) ?? []) }
-        set { UserDefaults.standard.set(Array(newValue), forKey: Self.removedDefaultsStorageKey) }
+        get { cachedRemovedDefaults }
+        set {
+            guard newValue != cachedRemovedDefaults else { return }
+            cachedRemovedDefaults = newValue
+            UserDefaults.standard.set(Array(newValue), forKey: Self.removedDefaultsStorageKey)
+        }
     }
 
+    private var cachedDisabledAutoStart: Set<String> = []
     private var disabledAutoStartAccountIds: Set<String> {
-        get { Set(UserDefaults.standard.stringArray(forKey: Self.disabledAutoStartAccountsKey) ?? []) }
+        get { cachedDisabledAutoStart }
         set {
+            guard newValue != cachedDisabledAutoStart else { return }
             objectWillChange.send()
+            cachedDisabledAutoStart = newValue
             UserDefaults.standard.set(Array(newValue), forKey: Self.disabledAutoStartAccountsKey)
         }
     }
@@ -608,10 +1037,13 @@ final class UsageStore: ObservableObject {
         evaluateAutoStart()
     }
 
+    private var cachedHiddenAccounts: Set<String> = []
     private var hiddenAccountIds: Set<String> {
-        get { Set(UserDefaults.standard.stringArray(forKey: Self.hiddenStorageKey) ?? []) }
+        get { cachedHiddenAccounts }
         set {
+            guard newValue != cachedHiddenAccounts else { return }
             objectWillChange.send()
+            cachedHiddenAccounts = newValue
             UserDefaults.standard.set(Array(newValue), forKey: Self.hiddenStorageKey)
         }
     }
@@ -688,12 +1120,15 @@ final class UsageStore: ObservableObject {
         UserDefaults.standard.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
     }
 
-    /// An account is "out" when its 5-hour session or its weekly limit is used up.
-    func isAccountOut(_ acc: ConnectedAccount) -> Bool {
+    /// An account is "out" when its 5-hour session (honoring lockout hysteresis) or weekly limit is used up.
+    func isAccountOut(_ acc: ConnectedAccount, now: Date = Date()) -> Bool {
         guard let rep = report(for: acc) else { return false }
-        let sessionUsed = rep.sessionWindow(showAgyThirdParty: showAgyThirdParty)?.usedPercent ?? 0
+        let session = rep.sessionWindow(showAgyThirdParty: showAgyThirdParty)
+        if effectiveSessionDepletion(for: acc.id, session: session, now: now).isDepleted {
+            return true
+        }
         let weeklyUsed = rep.weeklyWindow(showAgyThirdParty: showAgyThirdParty)?.usedPercent ?? 0
-        return sessionUsed >= 99.5 || weeklyUsed >= 99.5
+        return weeklyUsed >= 99.5
     }
 
     /// Pinned accounts for the Priority list: available ones in the user's order, used-up ones last.
@@ -795,8 +1230,12 @@ final class UsageStore: ObservableObject {
             return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
         }
 
-        accounts = merged
-        saveAccounts(merged)
+        if merged != accounts {
+            accounts = merged
+            saveAccounts(merged)
+        } else if UserDefaults.standard.data(forKey: Self.accountsStorageKey) == nil {
+            saveAccounts(merged)
+        }
         let validIds = Set(merged.map(\.id))
         let prunedPinned = pinnedAccountIds.filter { validIds.contains($0) }
         if prunedPinned != pinnedAccountIds {

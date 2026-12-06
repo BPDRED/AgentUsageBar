@@ -16,7 +16,7 @@ enum AutoStart {
     /// The session windows this app can start for a report.
     static func startable(_ report: ProviderReport) -> [UsageWindow] {
         report.windows.filter { window in
-            guard window.isSession else { return false }
+            guard window.isSession, !window.isDisabled else { return false }
             if report.provider == .antigravity { return antigravityModels[window.id] != nil }
             return true
         }
@@ -87,7 +87,9 @@ enum AutoStart {
 }
 
 enum Shell {
-    /// Runs to completion; nil on timeout. Returns the exit status and stdout.
+    private static let maxOutputBytes = 4 << 20
+
+    /// Runs to completion with bounded stdout and deadline covering both process exit and pipe EOF.
     static func run(_ executable: URL, _ arguments: [String], environment: [String: String], in folder: URL,
                     timeout: TimeInterval) -> (Int32, Data)? {
         let process = Process()
@@ -99,24 +101,81 @@ enum Shell {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+
         let lock = NSLock()
         var data = Data()
-        output.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil } else { lock.withLock { data.append(chunk) } }
+        let eof = DispatchSemaphore(value: 0)
+        var eofSignaled = false
+        func signalEOF() {
+            let shouldSignal: Bool = lock.withLock {
+                if eofSignaled { return false }
+                eofSignaled = true
+                return true
+            }
+            if shouldSignal { eof.signal() }
         }
+
+        let readHandle = output.fileHandleForReading
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                signalEOF()
+            } else {
+                var overflow = false
+                lock.withLock {
+                    if data.count < maxOutputBytes {
+                        let remaining = maxOutputBytes - data.count
+                        data.append(chunk.prefix(remaining))
+                    } else {
+                        overflow = true
+                    }
+                }
+                if overflow {
+                    handle.readabilityHandler = nil
+                    signalEOF()
+                }
+            }
+        }
+
         let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        do { try process.run() } catch { return nil }
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
+        let deadline = DispatchTime.now() + timeout
+        var childPid: pid_t = 0
+        process.terminationHandler = { _ in
+            ActiveChildProcesses.unregister(childPid)
+            exited.signal()
+        }
+        do {
+            try process.run()
+        } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? output.fileHandleForWriting.close()
+            return nil
+        }
+        childPid = process.processIdentifier
+        ActiveChildProcesses.register(childPid)
+        // Close parent's write end so EOF fires immediately when child closes stdout.
+        try? output.fileHandleForWriting.close()
+
+        defer {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+        }
+
+        if exited.wait(timeout: deadline) == .timedOut {
             process.terminate()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            let pid = childPid
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.75) {
+                if process.isRunning { kill(pid, SIGKILL) }
+                ActiveChildProcesses.unregister(pid)
             }
             return nil
         }
-        output.fileHandleForReading.readabilityHandler = nil
-        let rest = output.fileHandleForReading.readDataToEndOfFile()
-        return (process.terminationStatus, lock.withLock { data + rest })
+
+        // Wait briefly (up to remaining deadline, max 1s) for pipe EOF so a lingering grandchild cannot hang forever.
+        let eofDeadline = min(deadline, DispatchTime.now() + 1.0)
+        _ = eof.wait(timeout: eofDeadline)
+        return (process.terminationStatus, lock.withLock { data })
     }
 }

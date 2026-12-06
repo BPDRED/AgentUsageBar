@@ -10,8 +10,10 @@ import Foundation
 extension AntigravityReader {
     static let cliTimeout: TimeInterval = 30
 
-    static func cliExecutable(home: String) -> URL? {
-        Executables.first([home + "/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+    static func cliExecutable(home: String, forceRescan: Bool = false) -> URL? {
+        Executables.cachedExecutable(key: "agy.\(home)", forceRescan: forceRescan) {
+            Executables.first([home + "/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
+        }
     }
 
     static func readCLI(_ agy: URL, home: String, sandboxHome: String? = nil) -> Result<ProviderReport, String> {
@@ -49,17 +51,19 @@ extension AntigravityReader {
                 .sorted { ($0["window"] as? String == "5h" ? 0 : 1) < ($1["window"] as? String == "5h" ? 0 : 1) }
             for bucket in buckets {
                 let window = bucket["window"] as? String ?? ""
+                let disabled = bucket["disabled"] as? Bool ?? false
                 // proto3 JSON omits zero: a bucket without a fraction is empty.
                 let remaining = JSONValue.double(bucket["remaining_fraction"]) ?? 0
                 let used = min(100, max(0, (1 - remaining) * 100))
                 // An unused bucket reports the epoch: no timer is running.
                 // An untouched bucket reports the epoch, or a reset that keeps rolling
                 // to "now + window": either way no timer is running yet.
-                let reset = used < 0.5 ? nil
+                let reset = (disabled || used < 0.5) ? nil
                     : JSONValue.iso(bucket["reset_time"]).flatMap { $0.timeIntervalSince1970 > 86_400 && $0 > now ? $0 : nil }
                 let title = window == "5h" ? "\(name) · 5-hour" : window == "weekly" ? "\(name) · Weekly" : "\(name) · \(window)"
                 report.windows.append(UsageWindow(id: "ag.\(bucket["id"] as? String ?? title)", title: title,
-                                                  usedPercent: used, resetsAt: reset, isSession: window == "5h"))
+                                                  usedPercent: used, resetsAt: reset, isSession: window == "5h",
+                                                  isDisabled: disabled))
             }
         }
         if report.windows.isEmpty { report.problem = "The Antigravity CLI reported no limits." }
@@ -76,33 +80,13 @@ extension AntigravityReader {
     /// Runs a command to completion and returns its stdout, or nil on timeout.
     static func runOnce(_ executable: URL, arguments: [String], environment: [String: String],
                         timeout: TimeInterval) -> Data? {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.environment = environment
-        process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        let lock = NSLock()
-        var data = Data()
-        output.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil } else { lock.withLock { data.append(chunk) } }
-        }
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        do { try process.run() } catch { return nil }
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-            return nil
-        }
-        output.fileHandleForReading.readabilityHandler = nil
-        let rest = output.fileHandleForReading.readDataToEndOfFile()
-        return lock.withLock { data + rest }
+        guard let (_, data) = Shell.run(
+            executable,
+            arguments,
+            environment: environment,
+            in: URL(fileURLWithPath: "/", isDirectory: true),
+            timeout: timeout
+        ) else { return nil }
+        return data
     }
 }

@@ -14,13 +14,14 @@ import Foundation
 enum ClaudeReader {
     static let timeout: TimeInterval = 25
 
-    static func read(home: String = NSHomeDirectory(), configDir: String? = nil, now: Date = Date()) -> ProviderReport {
+    static func read(home: String = NSHomeDirectory(), configDir: String? = nil, now: Date = Date(),
+                     forceResets: Bool = false, forceRescan: Bool = false) -> ProviderReport {
         var cliProblem: String?
-        if let exe = executable(home: home) {
+        if let exe = executable(home: home, forceRescan: forceRescan) {
             switch askCLI(exe, home: home, configDir: configDir) {
             case .success(var report):
-                // Held resets come from a second, read-only request (with cached 429 fallback in ClaudeResets).
-                if configDir == nil, let resets = ClaudeResets.read(cliExecutable: exe, now: now) {
+                // Held resets come from a second, read-only request (checked at most once/day; manual Refresh overrides).
+                if configDir == nil, let resets = ClaudeResets.read(cliExecutable: exe, now: now, force: forceResets) {
                     report.bankedResets = resets
                 }
                 return report
@@ -43,10 +44,12 @@ enum ClaudeReader {
 
     /// Installer, Homebrew, npm and Node version-manager locations. The copy
     /// bundled inside the Claude desktop app is skipped: it has no sign-in.
-    static func executable(home: String) -> URL? {
-        let folders = [home + "/.local/bin", home + "/.claude/local", "/opt/homebrew/bin", "/usr/local/bin"]
-            + Executables.toolFolders(home: home)
-        return Executables.first(folders.map { $0 + "/claude" })
+    static func executable(home: String, forceRescan: Bool = false) -> URL? {
+        Executables.cachedExecutable(key: "claude.\(home)", forceRescan: forceRescan) {
+            let folders = [home + "/.local/bin", home + "/.claude/local", "/opt/homebrew/bin", "/usr/local/bin"]
+                + Executables.toolFolders(home: home, forceRescan: forceRescan)
+            return Executables.first(folders.map { $0 + "/claude" })
+        }
     }
 
     static func environment(for executable: URL, home: String, configDir: String? = nil) -> [String: String] {

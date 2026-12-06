@@ -89,6 +89,8 @@ struct UsagePanel: View {
     @State private var editingLabelText = ""
     @State private var renameError: String?
     @State private var pendingDeleteAccountId: String?
+    @State private var installedProviders: [Provider] = Provider.allCases
+    @State private var launchAtLoginState: Bool = false
 
     init(
         store: UsageStore,
@@ -190,8 +192,7 @@ struct UsagePanel: View {
         .animation(smoothCurve, value: store.showAgyThirdParty)
         .animation(smoothCurve, value: pendingDeleteAccountId)
         .onAppear {
-            store.syncConnectedAccounts()
-            store.refreshIfStale()
+            launchAtLoginState = store.launchAtLogin
         }
     }
 
@@ -279,7 +280,7 @@ struct UsagePanel: View {
             Group {
                 if currentView == .dashboard {
                     Button {
-                        store.refresh()
+                        store.refresh(force: true)
                     } label: {
                         Group {
                             if store.isRefreshing {
@@ -547,7 +548,7 @@ struct UsagePanel: View {
         let weekRem = weekly.map { max(0.0, min(100.0, 100.0 - $0.usedPercent)) } ?? 100.0
         let sessionUsed = session?.usedPercent
         let sessionRem = sessionUsed.map { max(0.0, min(100.0, 100.0 - $0)) }
-        let sessionIsUsedUp = (sessionUsed ?? 0) >= 99.5
+        let sessionIsUsedUp = store.effectiveSessionDepletion(for: acc.id, session: session, now: now).isDepleted
 
         let banked = rep?.displayedBankedResets(now: now).first
         let bankedDays = banked?.expiresAt.map { max(0, Int(ceil($0.timeIntervalSince(now) / 86_400))) }
@@ -760,7 +761,7 @@ struct UsagePanel: View {
     @ViewBuilder
     private func addAccountView(_ t: PanelTheme) -> some View {
         if addStep == .choose {
-            let installed = Provider.allCases.filter { $0.isCLIInstalled() }
+            let installed = installedProviders
             VStack(spacing: 14) {
                 VStack(spacing: 4) {
                     Text("Add Account")
@@ -844,6 +845,9 @@ struct UsagePanel: View {
                 }
             }
             .padding(.horizontal, 2)
+            .onAppear {
+                installedProviders = Provider.allCases.filter { $0.isCLIInstalled() }
+            }
         } else {
             let presets = ["Personal", "Work", "Client", "Team"]
             let trimmed = addLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1081,7 +1085,14 @@ struct UsagePanel: View {
 
                 settingsToggleRow(
                     "Launch at login",
-                    isOn: Binding(get: { store.launchAtLogin }, set: { store.launchAtLogin = $0 }),
+                    isOn: Binding(
+                        get: { launchAtLoginState },
+                        set: { newValue in
+                            launchAtLoginState = newValue
+                            store.launchAtLogin = newValue
+                            launchAtLoginState = store.launchAtLogin
+                        }
+                    ),
                     theme: t
                 )
 
@@ -1542,7 +1553,7 @@ private struct PinnedReorderList<RowContent: View>: View {
                                         measuredRowStep = geo.size.height + rowSpacing
                                     }
                                 }
-                                .onChange(of: geo.size.height) { h in
+                                .onChange(of: geo.size.height) { _, h in
                                     if idx == 0 {
                                         measuredRowStep = h + rowSpacing
                                     }
@@ -1940,6 +1951,7 @@ private struct UsageMetricRow: View {
     }
 
     private func resetText(isUsedUp: Bool) -> String {
+        if window.isDisabled { return "—" }
         guard let resets = window.resetsAt else {
             return window.usedPercent < 0.5 ? "Full" : "—"
         }

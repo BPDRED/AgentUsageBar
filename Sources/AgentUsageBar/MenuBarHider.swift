@@ -23,12 +23,17 @@ final class MenuBarHider {
 
     private var divider: NSStatusItem?
     private var rehideTimer: Timer?
+    private var cachedIsHiding: Bool = UserDefaults.standard.bool(forKey: "hider.isHiding")
     var onChange: (() -> Void)?
 
     /// Whether items left of the divider are pushed off-screen. Kept across launches.
     private(set) var isHiding: Bool {
-        get { UserDefaults.standard.bool(forKey: "hider.isHiding") }
-        set { UserDefaults.standard.set(newValue, forKey: "hider.isHiding") }
+        get { cachedIsHiding }
+        set {
+            guard newValue != cachedIsHiding else { return }
+            cachedIsHiding = newValue
+            UserDefaults.standard.set(newValue, forKey: "hider.isHiding")
+        }
     }
 
     var isEnabled: Bool { divider != nil }
@@ -86,6 +91,7 @@ final class MenuBarHider {
         let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.hide() }
         }
+        timer.tolerance = min(1.0, seconds * 0.1)
         RunLoop.main.add(timer, forMode: .common)
         rehideTimer = timer
     }

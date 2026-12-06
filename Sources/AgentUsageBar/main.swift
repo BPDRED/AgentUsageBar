@@ -27,8 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var localKeyMonitor: Any?
     private var resignObserver: NSObjectProtocol?
     private var changes: AnyCancellable?
-    private var appearanceObs: NSKeyValueObservation?
     private var labelTimer: Timer?
+    private var labelSleepObservers: [NSObjectProtocol] = []
+    private var pendingLabelUpdate = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MenuBarHider.seedPositions()
@@ -39,37 +40,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         store.applyHider()
-        appearanceObs = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.updateLabel(force: true) }
+
+        // Pause visual transition timer across sleep / screen lock; reschedule on wake.
+        let wsnc = NSWorkspace.shared.notificationCenter
+        let pauseTimer: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.labelTimer?.invalidate()
+                self?.labelTimer = nil
+            }
         }
-        labelTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updateLabel() }
+        let resumeTimer: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleLabelUpdate()
+            }
         }
-        labelTimer?.tolerance = 10
+        labelSleepObservers.append(wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: pauseTimer))
+        labelSleepObservers.append(wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: pauseTimer))
+        labelSleepObservers.append(wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: resumeTimer))
+        labelSleepObservers.append(wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: resumeTimer))
+
         updateLabel(force: true)
-        // objectWillChange fires before the change lands; draw on the next turn.
+        // Coalesce rapid objectWillChange bursts into a single update on the next runloop turn.
         changes = store.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.updateLabel() }
+            self?.scheduleLabelUpdate()
         }
     }
 
     private var lastSnapshot: MenuBarSnapshot?
-    private var lastDark: Bool?
+    private var lastTooltip: String?
 
-    private var isDarkMenuBar: Bool {
-        item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    private func scheduleLabelUpdate() {
+        guard !pendingLabelUpdate else { return }
+        pendingLabelUpdate = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingLabelUpdate = false
+            self.updateLabel(force: false)
+        }
     }
 
-    /// Rebuilds the label image only when its visual snapshot or appearance changes.
+    /// Rebuilds the appearance-adaptive label image ONLY when its visual snapshot changes,
+    /// and arms a one-shot timer for the next real visual boundary instead of waking every 60s.
     private func updateLabel(force: Bool = false) {
-        let snapshot = store.menuBarSnapshot()
-        let dark = isDarkMenuBar
-        if force || snapshot != lastSnapshot || dark != lastDark || item.button?.image == nil {
+        let now = Date()
+        let snapshot = store.menuBarSnapshot(now: now)
+        if force || snapshot != lastSnapshot || item.button?.image == nil {
             lastSnapshot = snapshot
-            lastDark = dark
-            item.button?.image = MenuBarLabel.render(snapshot, dark: dark)
+            item.button?.image = MenuBarLabel.renderAdaptive(snapshot)
+            let tip = store.menuBarTooltip
+            if tip != lastTooltip {
+                lastTooltip = tip
+                item.button?.toolTip = tip
+            }
         }
-        item.button?.toolTip = store.menuBarTooltip
+        scheduleNextLabelTick(now: now)
+    }
+
+    private func scheduleNextLabelTick(now: Date) {
+        labelTimer?.invalidate()
+        labelTimer = nil
+        guard let nextDate = store.nextMenuBarTransitionDate(now: now) else { return }
+        let delay = max(5.0, nextDate.timeIntervalSince(now))
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateLabel(force: false)
+            }
+        }
+        timer.tolerance = max(5.0, min(60.0, delay * 0.1))
+        RunLoop.main.add(timer, forMode: .common)
+        labelTimer = timer
     }
 
     @objc private func clicked() {
@@ -91,7 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openPanel() {
         guard let button = item.button, let buttonWindow = button.window else { return }
-        store.panelTab = .priority
+        if store.panelTab != .priority { store.panelTab = .priority }
+        store.isPanelOpen = true
         store.refreshIfStale()
 
         let buttonScreenRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
@@ -100,19 +140,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fullFrame = screen?.frame ?? visibleFrame
 
         let panelWidth: CGFloat = 380
-        let shadowPadH: CGFloat = 16
-        let shadowPadTop: CGFloat = 2
-        let shadowPadBottom: CGFloat = 22
-        let hostWidth = panelWidth + shadowPadH * 2
+        let hostWidth = panelWidth
 
-        // Fixed top-center anchor under the menu bar icon with a crisp 6pt gap and no pointer.
+        // Fixed top-center anchor under the menu bar icon with a crisp 6pt gap and no pointer or shadow.
         let cardTopY = buttonScreenRect.minY - 6
         let cardX = min(
             max(round(buttonScreenRect.midX - panelWidth / 2), fullFrame.minX + 8),
             fullFrame.maxX - panelWidth - 8
         )
         let maxAvailH = max(280, cardTopY - visibleFrame.minY - 12)
-        let hostHeight = maxAvailH + shadowPadTop + shadowPadBottom
+        let hostHeight = maxAvailH
 
         anchorX = cardX
         anchorTopY = cardTopY
@@ -125,19 +162,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.currentCardHeight = min(max(120, ceil(height)), maxAvailH)
                 }
             })
-            .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 8)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, shadowPadH)
-        .padding(.top, shadowPadTop)
-        .padding(.bottom, shadowPadBottom)
         .frame(width: hostWidth, height: hostHeight, alignment: .top)
 
         let host = NSHostingView(rootView: root)
         let p = FloatingPanel(
             contentRect: NSRect(
-                x: cardX - shadowPadH,
-                y: (cardTopY + shadowPadTop) - hostHeight,
+                x: cardX,
+                y: cardTopY - hostHeight,
                 width: hostWidth,
                 height: hostHeight
             ),
@@ -207,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Drop the panel's views when it closes, so nothing draws or ticks while hidden.
     private func closePanel() {
+        store.isPanelOpen = false
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
@@ -344,7 +378,7 @@ if CommandLine.arguments.contains("--test-autostart") {
         // Wait for the real startup refresh to finish so it can't interfere, then reset.
         let until = Date().addingTimeInterval(40)
         while (store.isRefreshing || store.lastRefresh == nil), Date() < until { pump() }
-        sent.clear(); UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
+        sent.clear(); store.resetAutoStartHistoryForTest()
         let t0 = Date()
         var failures = 0
         func check(_ name: String, _ ok: Bool) { print(ok ? "PASS" : "FAIL", name); if !ok { failures += 1 } }
@@ -391,6 +425,54 @@ if CommandLine.arguments.contains("--test-autostart") {
                                          now: ISO8601DateFormatter().date(from: "2026-12-05T14:00:00Z")!)
         check("Claude grant: one row per reset left, used-up grants hidden", grants.count == 1 && grants[0].title == "Full limit reset (November 2026)")
         check("Claude grant expiring in 5 days is red", grants.first?.expiresSoon(now: ISO8601DateFormatter().date(from: "2026-12-05T14:00:00Z")!) == true)
+
+        // Verify Antigravity 5h depleted lockout hysteresis (1% tick stays grayed out until reset ends or reset used).
+        let lockoutEnd = t0.addingTimeInterval(3 * 3600)
+        let agFullOut = report(.antigravity, "ag.gemini-5h", used: 100, resets: lockoutEnd)
+        store.updateDepletedLockout(accountId: "test.agy", report: agFullOut, now: t0)
+        let agTicked1Pct = report(.antigravity, "ag.gemini-5h", used: 99, resets: lockoutEnd)
+        store.updateDepletedLockout(accountId: "test.agy", report: agTicked1Pct, now: t0.addingTimeInterval(300))
+        let stillDepleted = store.effectiveSessionDepletion(for: "test.agy", session: agTicked1Pct.windows.first, now: t0.addingTimeInterval(300)).isDepleted
+        check("Antigravity 1% tick stays grayed out during 5h lockout", stillDepleted)
+
+        let afterEnd = store.effectiveSessionDepletion(for: "test.agy", session: agTicked1Pct.windows.first, now: lockoutEnd.addingTimeInterval(5)).isDepleted
+        check("Antigravity lockout clears once 5h timer ends", !afterEnd)
+
+        store.updateDepletedLockout(accountId: "test.agy2", report: agFullOut, now: t0)
+        let agResetUsed = report(.antigravity, "ag.gemini-5h", used: 4, resets: t0.addingTimeInterval(5 * 3600))
+        store.updateDepletedLockout(accountId: "test.agy2", report: agResetUsed, now: t0.addingTimeInterval(600))
+        let clearedByReset = !store.effectiveSessionDepletion(for: "test.agy2", session: agResetUsed.windows.first, now: t0.addingTimeInterval(600)).isDepleted
+        check("Antigravity lockout clears when reset restores quota near 100%", clearedByReset)
+
+        // Verify quantized MenuBarAgentSegment equality across different sub-minute timestamps.
+        let segA = store.menuBarSnapshot(now: t0)
+        let segB = store.menuBarSnapshot(now: t0.addingTimeInterval(0.5))
+        check("MenuBarSnapshot compares equal across sub-second timestamps", segA == segB)
+
+        // Test: Antigravity native Gemini limits drive menu bar & Priority even when 3rd-party Claude & GPT weekly is 0% left
+        let agNow = Date()
+        let agMixed = AntigravityReader.report(groups: [
+            [
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.64, "reset_time": ISO8601DateFormatter().string(from: agNow.addingTimeInterval(6 * 86_400))],
+                    ["id": "gemini-5h", "window": "5h", "remaining_fraction": 0.59, "reset_time": ISO8601DateFormatter().string(from: agNow.addingTimeInterval(4.5 * 3600))]
+                ]
+            ],
+            [
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": ISO8601DateFormatter().string(from: agNow.addingTimeInterval(2 * 86_400))],
+                    ["id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1.0]
+                ]
+            ]
+        ], now: agNow)
+        let agPrimaryWeekly = agMixed.weeklyWindow(showAgyThirdParty: true)
+        let agPrimarySession = agMixed.sessionWindow(showAgyThirdParty: true)
+        check("Antigravity primary weekly ignores depleted 3rd-party bucket", agPrimaryWeekly?.id == "ag.gemini-weekly" && Int((100 - (agPrimaryWeekly?.usedPercent ?? 100)).rounded()) == 64)
+        check("Antigravity primary session uses Gemini 5h", agPrimarySession?.id == "ag.gemini-5h" && Int((100 - (agPrimarySession?.usedPercent ?? 100)).rounded()) == 59)
+        check("AutoStart skips disabled 3p-5h bucket", !AutoStart.startable(agMixed).contains { $0.id == "ag.3p-5h" })
+
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
     }

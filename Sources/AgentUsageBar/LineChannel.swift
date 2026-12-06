@@ -19,6 +19,8 @@ final class LineChannel {
     private let lock = NSLock()
     private var buffer = Data()
     private var finished = false
+    private var closed = false
+    private var registeredPid: pid_t = 0
 
     init?(executable: URL, arguments: [String], environment: [String: String], timeout: TimeInterval) {
         deadline = .now() + timeout
@@ -41,6 +43,10 @@ final class LineChannel {
             output.fileHandleForReading.readabilityHandler = nil
             return nil
         }
+        registeredPid = process.processIdentifier
+        ActiveChildProcesses.register(registeredPid)
+        let pid = registeredPid
+        process.terminationHandler = { _ in ActiveChildProcesses.unregister(pid) }
     }
 
     deinit { close() }
@@ -61,6 +67,7 @@ final class LineChannel {
     /// The next JSON object, or nil once the tool ended or time ran out.
     func next() -> [String: Any]? {
         while true {
+            guard DispatchTime.now() < deadline else { return nil }
             let (line, ended): (Data?, Bool) = lock.withLock {
                 guard let newline = buffer.firstIndex(of: 0x0A) else { return (nil, finished) }
                 let line = buffer.subdata(in: buffer.startIndex..<newline)
@@ -76,16 +83,31 @@ final class LineChannel {
         }
     }
 
-    /// Closing stdin asks the tool to stop; one that lingers is terminated.
+    /// Closing stdin asks the tool to stop; one that lingers is terminated promptly.
     func close() {
+        let shouldClose: Bool = lock.withLock {
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard shouldClose else { return }
+        output.fileHandleForReading.readabilityHandler = nil
         try? input.fileHandleForWriting.close()
         let child = process
-        guard child.isRunning else { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
-            guard child.isRunning else { return }
+        let pid = registeredPid
+        guard child.isRunning else {
+            ActiveChildProcesses.unregister(pid)
+            return
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+            guard child.isRunning else {
+                ActiveChildProcesses.unregister(pid)
+                return
+            }
             child.terminate()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.75) {
                 if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+                ActiveChildProcesses.unregister(pid)
             }
         }
     }
