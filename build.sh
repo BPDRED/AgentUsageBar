@@ -30,6 +30,7 @@ done
 cp Resources/icons/codex-menubarTemplate*.png "$RES/"
 [[ -f Resources/icons/codex-color.png ]] && cp Resources/icons/codex-color.png "$RES/"
 [[ -f Resources/icons/antigravity-color.png ]] && cp Resources/icons/antigravity-color.png "$RES/"
+[[ -f Resources/icons/AppIcon.icns ]] && cp Resources/icons/AppIcon.icns "$RES/AppIcon.icns"
 # Antigravity's menu bar glyph lives inside its app.asar; Resources/icons keeps a copy.
 ASAR=/Applications/Antigravity.app/Contents/Resources/app.asar
 if [[ -f "$ASAR" ]]; then
@@ -62,6 +63,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>$APP</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>$EXE</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>1</string>

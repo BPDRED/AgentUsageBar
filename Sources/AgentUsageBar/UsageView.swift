@@ -245,6 +245,8 @@ struct UsagePanel: View {
             Group {
                 if currentView == .dashboard {
                     HStack(spacing: 4) {
+                        AppMarkIcon(size: 14)
+                            .padding(.trailing, 1)
                         Text("Usage")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(t.fg)
@@ -2030,6 +2032,66 @@ private struct MonochromeGlyphView: View {
         } else {
             Color.clear.frame(width: size, height: size)
         }
+    }
+}
+
+private struct AppMarkIcon: View {
+    var size: CGFloat = 14
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 512.0
+            ctx.scaleBy(x: s, y: s)
+
+            let ringGradient = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [Color(hex: 0x34d399), Color(hex: 0x059669)]),
+                startPoint: CGPoint(x: 256, y: 0),
+                endPoint: CGPoint(x: 256, y: 512)
+            )
+            let strokeStyle = StrokeStyle(lineWidth: 62, lineCap: .round, lineJoin: .round)
+
+            var arc1 = Path()
+            arc1.addArc(
+                center: CGPoint(x: 256, y: 256),
+                radius: 225,
+                startAngle: .radians(atan2(38.09 - 256.0, 312.03 - 256.0)),
+                endAngle: .radians(atan2(199.97 - 256.0, 473.91 - 256.0)),
+                clockwise: false
+            )
+            ctx.stroke(arc1, with: ringGradient, style: strokeStyle)
+
+            var arc2 = Path()
+            arc2.addArc(
+                center: CGPoint(x: 256, y: 256),
+                radius: 225,
+                startAngle: .radians(atan2(312.03 - 256.0, 473.91 - 256.0)),
+                endAngle: .radians(atan2(38.09 - 256.0, 199.97 - 256.0)),
+                clockwise: false
+            )
+            ctx.stroke(arc2, with: ringGradient, style: strokeStyle)
+
+            ctx.translateBy(x: 256, y: 256)
+            ctx.rotate(by: .degrees(18))
+            ctx.scaleBy(x: 13.635, y: 13.635)
+            ctx.translateBy(x: -16.0, y: -18.5)
+
+            var pupil = Path()
+            pupil.move(to: CGPoint(x: 23.59, y: 14.66))
+            pupil.addCurve(to: CGPoint(x: 24.50, y: 18.50), control1: CGPoint(x: 24.19, y: 15.86), control2: CGPoint(x: 24.50, y: 17.15))
+            pupil.addCurve(to: CGPoint(x: 16.00, y: 27.00), control1: CGPoint(x: 24.50, y: 23.19), control2: CGPoint(x: 20.69, y: 27.00))
+            pupil.addCurve(to: CGPoint(x: 7.50, y: 18.50), control1: CGPoint(x: 11.31, y: 27.00), control2: CGPoint(x: 7.50, y: 23.19))
+            pupil.addCurve(to: CGPoint(x: 16.00, y: 10.00), control1: CGPoint(x: 7.50, y: 13.81), control2: CGPoint(x: 11.31, y: 10.00))
+            pupil.addCurve(to: CGPoint(x: 16.42, y: 10.06), control1: CGPoint(x: 16.07, y: 10.00), control2: CGPoint(x: 16.24, y: 10.00))
+            pupil.addCurve(to: CGPoint(x: 17.08, y: 10.81), control1: CGPoint(x: 16.76, y: 10.17), control2: CGPoint(x: 17.01, y: 10.46))
+            pupil.addCurve(to: CGPoint(x: 21.35, y: 14.29), control1: CGPoint(x: 17.50, y: 12.82), control2: CGPoint(x: 19.29, y: 14.29))
+            pupil.addCurve(to: CGPoint(x: 22.42, y: 14.15), control1: CGPoint(x: 21.73, y: 14.29), control2: CGPoint(x: 22.10, y: 14.24))
+            pupil.addCurve(to: CGPoint(x: 23.59, y: 14.66), control1: CGPoint(x: 22.89, y: 14.02), control2: CGPoint(x: 23.37, y: 14.24))
+            pupil.closeSubpath()
+
+            ctx.fill(pupil, with: .color(Color(hex: 0x064e3b)))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

@@ -314,7 +314,8 @@ enum MenuBarLabel {
 
                 let rawPct = max(0, min(100, seg.showRemaining ? 100 - seg.fiveUsed : seg.fiveUsed))
                 let shown = Int(rawPct.rounded())
-                let fiveColor = seg.fiveUsed >= 80 ? p.red : (seg.fiveUsed >= 50 ? p.yellow : p.fg)
+                let fiveLeft = Int(max(0, min(100, 100 - seg.fiveUsed)).rounded())
+                let fiveColor = fiveLeft < 30 ? p.red : p.fg
 
                 let topAttr = NSMutableAttributedString()
                 if let lbl = seg.accountLabel {
