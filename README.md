@@ -89,7 +89,7 @@ Built natively in SwiftUI and AppKit to stay completely quiet between checks:
 
 - **Event-driven menu bar scheduling** — Arms a single one-shot timer for the next real visual boundary (countdown minute tick, hour-dot transition, day rollover, or midnight) instead of polling every 60 seconds.
 - **Pre-rendered appearance-adaptive 2x sRGB bitmaps** — Draws light and dark status bar images once per state change with snapshot equality checks, avoiding CoreUI redraw loops and KVO overhead.
-- **Lazy panel allocation & tight backing sizing** — Creates the SwiftUI panel only while open, sizes the window tightly to the card height, releases its backing store on close, and sizes the menu bar hider spacer to the active display width.
+- **Lazy panel teardown & display-width hider** — Creates the SwiftUI panel only while open, releases its window and backing store immediately on close, and sizes the menu bar hider spacer to the active display width.
 - **14-day CLI path & plan caches + daily ledger** — Caches resolved executable paths, Node tool folders, and Antigravity plan metadata across launches (bypassed immediately on manual `⌘R` refresh) and skips redundant banked-reset API calls.
 
 ---
