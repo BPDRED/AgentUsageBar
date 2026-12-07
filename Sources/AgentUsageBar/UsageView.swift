@@ -579,9 +579,21 @@ struct UsagePanel: View {
                 }
 
                 HStack(spacing: 4) {
+                    if let weekly {
+                        let weekUsed = max(0.0, min(100.0, weekly.usedPercent))
+                        let weekPct = Int((store.showRemaining ? (100.0 - weekUsed) : weekUsed).rounded())
+                        Text("\(weekPct)%")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(t.providerNameColor(acc.provider))
+                            .fixedSize()
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(t.faint)
+                    }
                     Text(acc.provider.displayName)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(t.providerNameColor(acc.provider))
+                        .fixedSize()
                     if showAccLabel {
                         Text("·")
                             .font(.system(size: 11))
