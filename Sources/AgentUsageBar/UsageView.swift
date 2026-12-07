@@ -577,6 +577,8 @@ struct UsagePanel: View {
                             .foregroundStyle(t.muted)
                     }
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
                 HStack(spacing: 4) {
                     if let weekly {
@@ -585,28 +587,33 @@ struct UsagePanel: View {
                         Text("\(weekPct)%")
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(t.providerNameColor(acc.provider))
-                            .fixedSize()
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("·")
                             .font(.system(size: 11))
                             .foregroundStyle(t.faint)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(acc.provider.displayName)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(t.providerNameColor(acc.provider))
-                        .fixedSize()
+                        .fixedSize(horizontal: true, vertical: false)
                     if showAccLabel {
                         Text("·")
                             .font(.system(size: 11))
                             .foregroundStyle(t.faint)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text(acc.label)
                             .font(.system(size: 11))
                             .foregroundStyle(t.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     if let bankedDays {
                         let resetColor = bankedUrgent ? t.red : t.muted
                         Text("·")
                             .font(.system(size: 11))
                             .foregroundStyle(t.faint)
+                            .fixedSize(horizontal: true, vertical: false)
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 10, weight: .semibold))
@@ -615,11 +622,13 @@ struct UsagePanel: View {
                                 .font(.system(size: 11, weight: bankedUrgent ? .semibold : .regular).monospacedDigit())
                                 .foregroundStyle(resetColor)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
+                .lineLimit(1)
             }
-
-            Spacer(minLength: 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
 
             VStack(alignment: .trailing, spacing: 1.5) {
                 if let session, let rem = sessionRem, let used = sessionUsed {
@@ -639,6 +648,8 @@ struct UsagePanel: View {
                         .foregroundStyle(t.faint)
                 }
             }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
 
             if showDragGrip {
                 let grip = DragGripIcon(color: isDragging ? t.accent : t.faint)
