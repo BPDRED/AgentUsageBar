@@ -1857,6 +1857,8 @@ private struct AccountSectionCard: View {
 
     @State private var dueEditorOpen = false
     @State private var dueDraft = 1
+    @State private var codexAutoHintActive = false
+    @State private var codexHintTask: Task<Void, Never>?
 
     /// Claude and Antigravity bill monthly with no date this app can always read, so a hold edits the day.
     private var supportsDueDayEditor: Bool { provider == .claude || provider == .antigravity }
@@ -1877,6 +1879,11 @@ private struct AccountSectionCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(theme.cardBorder, lineWidth: 1)
         )
+        .onDisappear {
+            codexHintTask?.cancel()
+            codexHintTask = nil
+            codexAutoHintActive = false
+        }
         .opacity(theme.mono ? 0.6 : 1)
     }
 
@@ -2062,15 +2069,18 @@ private struct AccountSectionCard: View {
             ? Color(hex: theme.dark ? 0xc06864 : 0xb85c58).opacity(theme.dark ? 0.56 : 0.52)
             : theme.faint.opacity(theme.dark ? 0.55 : 0.58)
         let source = subInfo.isManual ? "Set by you" : (subInfo.isEstimate ? "Estimated monthly renewal · edit in Settings" : nil)
-        let gestureHint = supportsDueDayEditor ? "Double-click to hide · Hold 2s to edit" : "Double-click or hold 2s to hide"
+        let gestureHint = supportsDueDayEditor ? "Double-click to hide · Hold 2s to edit" : "Double-click to hide · Hold 2s for info"
         let help = ["Subscription \(label.days < 0 ? "ended" : "renews or ends") \(Format.day(subInfo.date))", source, gestureHint]
             .compactMap { $0 }
             .joined(separator: " · ")
 
         // This line sits in front of the body's gesture layer, so it carries its own gestures.
-        return Text(label.text)
+        let showHint = codexAutoHintActive && !supportsDueDayEditor
+        return ShimmerSwapText(
+            text: showHint ? "Synced automatically from Codex" : label.text,
+            color: showHint ? theme.faint.opacity(theme.dark ? 0.68 : 0.65) : color
+        )
             .font(.system(size: 10, weight: .medium).monospacedDigit())
-            .foregroundStyle(color)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.top, 3)
@@ -2108,12 +2118,16 @@ private struct AccountSectionCard: View {
     }
 
     private func toggleDates() {
+        codexHintTask?.cancel()
+        codexHintTask = nil
+        codexAutoHintActive = false
         withAnimation(smoothCurve) { store.toggleSubscriptionDate(for: account) }
     }
 
-    /// Hold 2s: edit the due day on Claude / Antigravity while dates are shown; otherwise show or hide them.
+    /// Hold 2s: reveal a hidden date; edit the due day on Claude / Antigravity; on Codex, briefly explain the date is automatic.
     private func handleHold() {
-        guard store.isSubscriptionDateVisible(for: account), supportsDueDayEditor else { return toggleDates() }
+        guard store.isSubscriptionDateVisible(for: account) else { return toggleDates() }
+        guard supportsDueDayEditor else { return showCodexAutoHint() }
         // While the card still says "Checking…" the editor has nowhere to show.
         guard report != nil else { return }
         let calendar = Calendar.current
@@ -2123,8 +2137,202 @@ private struct AccountSectionCard: View {
         withAnimation(smoothCurve) { dueEditorOpen = true }
     }
 
+    /// Swaps the footer to "Synced automatically from Codex" for a moment, then back.
+    private func showCodexAutoHint() {
+        codexHintTask?.cancel()
+        codexAutoHintActive = true
+        codexHintTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            codexAutoHintActive = false
+        }
+    }
+
     private func closeDueEditor() {
         withAnimation(smoothCurve) { dueEditorOpen = false }
+    }
+}
+
+/// Text that swaps with a left-to-right white wipe. At rest it is a single plain `Text`:
+/// no overlays, no timers, no animation. Only the ~0.55s swap itself draws extra layers.
+private struct ShimmerSwapText: View {
+    let text: String
+    let color: Color
+
+    @State private var displayedText: String
+    @State private var displayedColor: Color
+    @State private var nextText: String
+    @State private var nextColor: Color
+    @State private var wipeProgress: CGFloat = 1
+    @State private var isWiping = false
+    @State private var wipeGeneration = 0
+    @State private var settleTask: Task<Void, Never>?
+
+    init(text: String, color: Color) {
+        self.text = text
+        self.color = color
+        _displayedText = State(initialValue: text)
+        _displayedColor = State(initialValue: color)
+        _nextText = State(initialValue: text)
+        _nextColor = State(initialValue: color)
+    }
+
+    var body: some View {
+        Group {
+            if isWiping {
+                ShimmerWipeLayer(
+                    progress: wipeProgress,
+                    outgoingText: displayedText, outgoingColor: displayedColor,
+                    incomingText: nextText, incomingColor: nextColor
+                )
+            } else {
+                Text(text).foregroundStyle(color)
+            }
+        }
+        .onChange(of: text) { _, newText in startWipe(to: newText) }
+        .onChange(of: color) { _, newColor in
+            if !isWiping { displayedColor = newColor }
+        }
+        .onDisappear {
+            wipeGeneration += 1
+            settleTask?.cancel()
+            isWiping = false
+            displayedText = text
+            displayedColor = color
+        }
+    }
+
+    private func startWipe(to newText: String) {
+        settleTask?.cancel()
+        wipeGeneration += 1
+        let generation = wipeGeneration
+        if isWiping {
+            // Interrupted mid-swap: the incoming text becomes the outgoing one.
+            displayedText = nextText
+            displayedColor = nextColor
+        }
+        nextText = newText
+        nextColor = color
+        // Mount the layer at 0 first; the 0 → 1 animation starts on the next run-loop turn,
+        // otherwise SwiftUI coalesces both writes and mounts it already finished.
+        var reset = Transaction()
+        reset.disablesAnimations = true
+        withTransaction(reset) {
+            wipeProgress = 0
+            isWiping = true
+        }
+        DispatchQueue.main.async {
+            guard wipeGeneration == generation, isWiping else { return }
+            withAnimation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: 0.55)) { wipeProgress = 1 }
+        }
+        settleTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(0.6))
+            guard !Task.isCancelled, wipeGeneration == generation else { return }
+            displayedText = nextText
+            displayedColor = nextColor
+            isWiping = false
+        }
+    }
+}
+
+/// One frame of the wipe: the old text dissolves ahead of a bright band, the new one
+/// emerges behind it. SwiftUI interpolates `progress` (0 → 1) per frame.
+private struct ShimmerWipeLayer: View, Animatable {
+    var progress: CGFloat
+    let outgoingText: String
+    let outgoingColor: Color
+    let incomingText: String
+    let incomingColor: Color
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static let bandWidth: CGFloat = 0.26
+    private static let seam: CGFloat = 0.06
+    private static let glintHalfWidth: CGFloat = 0.012
+
+    var body: some View {
+        let p = min(max(progress, 0), 1)
+        // Beam center runs from just off the left edge to just off the right edge,
+        // so the soft seam is fully clear of the text at both ends.
+        let center = -Self.seam / 2 + p * (1 + Self.seam)
+        let half = Self.bandWidth / 2
+        let dark = colorScheme == .dark
+        ZStack {
+            // Sizes the layer to the wider of the two strings.
+            Text(outgoingText).hidden()
+            Text(incomingText).hidden()
+        }
+        .overlay {
+            ZStack {
+                layer(outgoingText, outgoingColor)
+                    .mask(edgeMask(at: center, keepLeading: false))
+                layer(incomingText, incomingColor)
+                    .mask(edgeMask(at: center, keepLeading: true))
+                // White flash, lit only on the glyphs that are actually visible right now.
+                LinearGradient(
+                    stops: gradientStops([
+                        (center - half, .white.opacity(0)),
+                        (center, .white.opacity(dark ? 0.95 : 1)),
+                        (center + half, .white.opacity(0))
+                    ]),
+                    startPoint: .leading, endPoint: .trailing
+                )
+                .mask(
+                    ZStack {
+                        layer(outgoingText, .black).mask(edgeMask(at: center, keepLeading: false))
+                        layer(incomingText, .black).mask(edgeMask(at: center, keepLeading: true))
+                    }
+                )
+                .opacity(sin(Double(p) * .pi))
+                // Thin glint bar riding the seam.
+                LinearGradient(
+                    stops: gradientStops([
+                        (center - Self.glintHalfWidth * 2, .white.opacity(0)),
+                        (center, .white.opacity(dark ? 0.28 : 0.7)),
+                        (center + Self.glintHalfWidth * 2, .white.opacity(0))
+                    ]),
+                    startPoint: .leading, endPoint: .trailing
+                )
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func layer(_ string: String, _ color: Color) -> some View {
+        Text(string)
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Clamps to 0...1 and keeps the locations non-decreasing.
+    private func gradientStops(_ raw: [(CGFloat, Color)]) -> [Gradient.Stop] {
+        var last: CGFloat = 0
+        var stops = [Gradient.Stop(color: raw[0].1, location: 0)]
+        for (location, color) in raw {
+            let clamped = max(last, min(1, max(0, location)))
+            stops.append(.init(color: color, location: clamped))
+            last = clamped
+        }
+        stops.append(.init(color: raw[raw.count - 1].1, location: 1))
+        return stops
+    }
+
+    /// Soft-edged half mask around `center`: leading half for the new text, trailing for the old.
+    private func edgeMask(at center: CGFloat, keepLeading: Bool) -> some View {
+        let h = Self.seam / 2
+        let on = Color.black, off = Color.clear
+        return LinearGradient(
+            stops: gradientStops([
+                (center - h, keepLeading ? on : off),
+                (center + h, keepLeading ? off : on)
+            ]),
+            startPoint: .leading, endPoint: .trailing
+        )
     }
 }
 

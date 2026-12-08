@@ -67,7 +67,8 @@ Keep extra status icons out of sight without running a separate menu bar manager
 |:---:|:---:|
 | ![Settings View](docs/screenshots/panel-settings.png) | ![Add Account Provider Selection](docs/screenshots/panel-add-account.png) |
 
-- **Priority & All Usage Views** — Pin key accounts to **Priority** for a compact dashboard with weekly progress rings, drag-to-reorder handles, reset timestamps, and banked reset pills — or switch to **All Usage** for full Session, Weekly, and expandable Antigravity **Claude & GPT** buckets.
+- **Priority & All Usage Views** — Pin key accounts to **Priority** for a compact dashboard with weekly progress rings with the weekly percentage shown inline beside each provider name, drag-to-reorder handles, reset timestamps, and banked reset pills — or switch to **All Usage** for full Session, Weekly, and expandable Antigravity **Claude & GPT** buckets.
+- **Subtle Subscription Expiry Tracking** — A centered, low-contrast `X days · dd Mon` footer on each **All Usage** card (muted red when under 7 days remain). Codex's plan end date is read automatically from its local `auth.json` ID token; Claude and Antigravity support recurring monthly due days (`1–31`) or exact dates per account. **Double-click** any card to hide or reveal that card's date individually; **hold 2 seconds** on Claude or Antigravity to edit its monthly due day inline (or on Codex to show an auto-sync hint), or manage dates anytime via the calendar button in **Settings**.
 - **Guided Multi-Account Setup** — Click `+` to open **Add Account**: only providers whose CLI (`claude`, `codex`, or `agy`) is installed on your Mac appear in the list. Select one, enter a unique label, and launch its isolated local config directory (`~/.config/agent-usage-bar/...`) directly from the panel. Manage visibility, ordering, renaming, and menu bar grouping per profile.
 - **Banked Reset Tracking with Daily Local Ledger** — Logs banked limit resets locally in `~/Library/Application Support/AgentUsageBar/resets-log.json`, calculating remaining expiration days offline and reconciling remotely at most once per day (or when you click Refresh / press `⌘R`). Expiring resets under 7 days highlight in red.
 - **Smart Running-App-Aware Polling** — Detects open AI desktop apps and active CLI processes with zero subprocess overhead. Running providers refresh on your chosen cadence (`30m`, `15m`, `5m`, `3m`, `1m`, or `Live`), while idle providers throttle down to 15 minutes with per-account failure backoff.
@@ -108,7 +109,7 @@ Built natively in SwiftUI and AppKit to stay completely quiet between checks:
 
 | Agent | Local Data Source | Quotas &amp; Reset Times |
 |---|---|---|
-| **Codex** | `codex app-server` JSON-RPC over stdin/stdout (`initialize` → `account/read {refreshToken: false}` → `account/rateLimits/read`) | Exact 5h &amp; Weekly (`resetsAt`) + banked resets |
+| **Codex** | `codex app-server` JSON-RPC over stdin/stdout (`initialize` → `account/read {refreshToken: false}` → `account/rateLimits/read`) | Exact 5h &amp; Weekly (`resetsAt`) + banked resets + subscription expiry (local `auth.json`) |
 | **Claude** *(primary)* | Signed-in `claude` CLI with `--input-format stream-json` (`initialize` → `get_usage`; no prompt, tools, MCP, or hooks) + local Keychain banked-grant read | Exact 5h &amp; Weekly (`resets_at`) + banked resets |
 | **Claude** *(fallback)* | `~/Library/Application Support/Claude/plan-usage-history.json` (written by the Claude app while its menu bar icon is enabled) | Estimated from local history (`~`) |
 | **Antigravity** | Local CLI / language server status (`GetUserStatus`) discovered via `~/.gemini/antigravity/daemon/hub_*.json` | Exact per-model `resetTime` (Gemini + optional Claude/GPT) |
