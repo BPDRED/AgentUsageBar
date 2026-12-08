@@ -223,7 +223,22 @@ final class UsageStore: ObservableObject {
         didSet {
             guard showSubscriptionDates != oldValue else { return }
             UserDefaults.standard.set(showSubscriptionDates, forKey: Self.showSubscriptionDatesKey)
+            if showSubscriptionDates, !preserveHiddenSubscriptionsOnMasterEnable, !hiddenSubscriptionAccountIds.isEmpty {
+                hiddenSubscriptionAccountIds = []
+                saveHiddenSubscriptionAccountIds()
+            }
         }
+    }
+
+    /// Accounts whose expiry line the user hid with a card gesture. The master switch above wins over this.
+    @Published private(set) var hiddenSubscriptionAccountIds: Set<String> =
+        Set(UserDefaults.standard.stringArray(forKey: "hiddenSubscriptionAccountIds.v1") ?? [])
+
+    private static let hiddenSubscriptionAccountIdsKey = "hiddenSubscriptionAccountIds.v1"
+    private var preserveHiddenSubscriptionsOnMasterEnable = false
+
+    private func saveHiddenSubscriptionAccountIds() {
+        UserDefaults.standard.set(Array(hiddenSubscriptionAccountIds), forKey: Self.hiddenSubscriptionAccountIdsKey)
     }
 
     /// Dates the user set by hand in Settings, keyed by account id. They win over read dates.
@@ -252,7 +267,7 @@ final class UsageStore: ObservableObject {
         return exact[accountId] != nil
     }
 
-    private var lastSubscriptionToggle: Date = .distantPast
+    private var lastSubscriptionToggleByAccount: [String: Date] = [:]
 
     func manualSubscriptionExpiry(for account: ConnectedAccount) -> Date? {
         manualSubscriptionExpiries[account.id]
@@ -316,13 +331,31 @@ final class UsageStore: ObservableObject {
         return (auto, false, rep.subscriptionDateIsEstimate)
     }
 
-    /// Shows or hides the expiry lines. A second call within half a second is ignored,
-    /// so one double-click caught by nested views toggles only once.
-    func toggleSubscriptionDates() {
+    func isSubscriptionDateVisible(for account: ConnectedAccount) -> Bool {
+        showSubscriptionDates && !hiddenSubscriptionAccountIds.contains(account.id)
+    }
+
+    /// Shows or hides one card's expiry line. A second call for the same account within half
+    /// a second is ignored, so one double-click caught by nested views toggles only once.
+    /// With the master switch off, this reveals only this card and keeps the others hidden.
+    func toggleSubscriptionDate(for account: ConnectedAccount) {
         let now = Date()
-        guard now.timeIntervalSince(lastSubscriptionToggle) > 0.5 else { return }
-        lastSubscriptionToggle = now
-        showSubscriptionDates.toggle()
+        if let last = lastSubscriptionToggleByAccount[account.id], now.timeIntervalSince(last) <= 0.5 { return }
+        lastSubscriptionToggleByAccount[account.id] = now
+        if !showSubscriptionDates {
+            hiddenSubscriptionAccountIds = Set(accounts.map(\.id)).subtracting([account.id])
+            saveHiddenSubscriptionAccountIds()
+            preserveHiddenSubscriptionsOnMasterEnable = true
+            showSubscriptionDates = true
+            preserveHiddenSubscriptionsOnMasterEnable = false
+        } else {
+            if hiddenSubscriptionAccountIds.contains(account.id) {
+                hiddenSubscriptionAccountIds.remove(account.id)
+            } else {
+                hiddenSubscriptionAccountIds.insert(account.id)
+            }
+            saveHiddenSubscriptionAccountIds()
+        }
     }
 
     @AppStorage("autoStart.claude") var autoStartClaude = true { willSet { objectWillChange.send() } }
@@ -610,6 +643,10 @@ final class UsageStore: ObservableObject {
     private(set) var nextCheckDate: Date?
 
     /// Self-test only: clears in-memory and persisted auto-start history.
+    func restoreHiddenSubscriptionsForTest(_ ids: Set<String>) {
+        hiddenSubscriptionAccountIds = ids
+        saveHiddenSubscriptionAccountIds()
+    }
     func resetAutoStartHistoryForTest() {
         lastStarts = [:]
         lastFailures.removeAll()
@@ -1549,6 +1586,9 @@ final class UsageStore: ObservableObject {
         var disabledAuto = disabledAutoStartAccountIds
         if disabledAuto.remove(account.id) != nil {
             disabledAutoStartAccountIds = disabledAuto
+        }
+        if hiddenSubscriptionAccountIds.remove(account.id) != nil {
+            saveHiddenSubscriptionAccountIds()
         }
         clearManualSubscription(for: account, refetch: false)
         accountReports.removeValue(forKey: account.id)

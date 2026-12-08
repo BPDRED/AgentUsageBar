@@ -202,6 +202,7 @@ struct UsagePanel: View {
         .animation(smoothCurve, value: pendingDeleteAccountId)
         .animation(smoothCurve, value: editingExpiryAccountId)
         .animation(smoothCurve, value: store.showSubscriptionDates)
+        .animation(smoothCurve, value: store.hiddenSubscriptionAccountIds)
         .onAppear {
             launchAtLoginState = store.launchAtLogin
         }
@@ -1988,7 +1989,7 @@ private struct AccountSectionCard: View {
                 if dueEditorOpen {
                     dueDayEditor
                         .transition(.opacity)
-                } else if store.showSubscriptionDates, let subInfo = store.effectiveSubscriptionExpiry(for: account, now: now) {
+                } else if store.isSubscriptionDateVisible(for: account), let subInfo = store.effectiveSubscriptionExpiry(for: account, now: now) {
                     subscriptionFooter(subInfo)
                         .transition(.opacity)
                 }
@@ -2107,12 +2108,12 @@ private struct AccountSectionCard: View {
     }
 
     private func toggleDates() {
-        withAnimation(smoothCurve) { store.toggleSubscriptionDates() }
+        withAnimation(smoothCurve) { store.toggleSubscriptionDate(for: account) }
     }
 
     /// Hold 2s: edit the due day on Claude / Antigravity while dates are shown; otherwise show or hide them.
     private func handleHold() {
-        guard store.showSubscriptionDates, supportsDueDayEditor else { return toggleDates() }
+        guard store.isSubscriptionDateVisible(for: account), supportsDueDayEditor else { return toggleDates() }
         // While the card still says "Checking…" the editor has nowhere to show.
         guard report != nil else { return }
         let calendar = Calendar.current

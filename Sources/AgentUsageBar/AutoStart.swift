@@ -67,8 +67,10 @@ enum AutoStart {
         }
     }
 
-    /// `--test-autostart` checks for the subscription expiry helpers. Pure: touches no saved settings.
-    static func runSubscriptionSelfTests(_ check: (String, Bool) -> Void) {
+    /// `--test-autostart` checks for the subscription expiry helpers and per-card hiding.
+    /// Saved subscription display settings are restored afterwards.
+    @MainActor
+    static func runSubscriptionSelfTests(store: UsageStore, _ check: (String, Bool) -> Void) {
         let calendar = Calendar.current
         let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
         func label(inDays days: Int) -> (date: Date, result: (days: Int, text: String, isUrgent: Bool)) {
@@ -142,6 +144,55 @@ enum AutoStart {
               due(31, at: day(2026, 3, 1)).date == midnight(2026, 3, 31) && due(30, at: day(2026, 1, 31)).date == midnight(2026, 2, 28))
         check("Due day out of range is clamped",
               due(0, at: dec8).date == midnight(2027, 1, 1) && due(45, at: dec8).date == midnight(2026, 12, 31))
+
+        // Per-card hiding. Debounce is per account, so each account is toggled once per step.
+        let defaults = UserDefaults.standard
+        let savedShow = defaults.object(forKey: "showSubscriptionDates")
+        let savedHidden = defaults.object(forKey: "hiddenSubscriptionAccountIds.v1")
+        defer {
+            if let savedShow { defaults.set(savedShow, forKey: "showSubscriptionDates") }
+            else { defaults.removeObject(forKey: "showSubscriptionDates") }
+            if let savedHidden { defaults.set(savedHidden, forKey: "hiddenSubscriptionAccountIds.v1") }
+            else { defaults.removeObject(forKey: "hiddenSubscriptionAccountIds.v1") }
+        }
+        let savedShowFlag = store.showSubscriptionDates
+        let savedHiddenSet = store.hiddenSubscriptionAccountIds
+        let accA = ConnectedAccount(id: "selftest.a", provider: .claude, label: "A", sandboxDir: "/tmp/selftest-a")
+        let accB = ConnectedAccount(id: "selftest.b", provider: .claude, label: "B", sandboxDir: "/tmp/selftest-b")
+        store.showSubscriptionDates = false
+        store.showSubscriptionDates = true
+        check("Master switch ON leaves all cards visible",
+              store.hiddenSubscriptionAccountIds.isEmpty
+              && store.isSubscriptionDateVisible(for: accA) && store.isSubscriptionDateVisible(for: accB))
+        store.toggleSubscriptionDate(for: accA)
+        check("Hiding one card leaves the other visible",
+              !store.isSubscriptionDateVisible(for: accA) && store.isSubscriptionDateVisible(for: accB))
+        check("Hidden card is saved",
+              (defaults.stringArray(forKey: "hiddenSubscriptionAccountIds.v1") ?? []) == ["selftest.a"])
+        store.toggleSubscriptionDate(for: accA)
+        check("Immediate repeat on the same card is ignored", !store.isSubscriptionDateVisible(for: accA))
+        store.toggleSubscriptionDate(for: accB)
+        check("Another card is not blocked by the debounce",
+              !store.isSubscriptionDateVisible(for: accB))
+        Thread.sleep(forTimeInterval: 0.6)
+        store.toggleSubscriptionDate(for: accA)
+        check("Toggling again reveals the card", store.isSubscriptionDateVisible(for: accA))
+        store.showSubscriptionDates = false
+        check("Master switch OFF hides every card",
+              !store.isSubscriptionDateVisible(for: accA) && !store.isSubscriptionDateVisible(for: accB))
+        store.showSubscriptionDates = true
+        check("Master switch ON clears per-card hides",
+              store.hiddenSubscriptionAccountIds.isEmpty
+              && (defaults.stringArray(forKey: "hiddenSubscriptionAccountIds.v1") ?? []).isEmpty
+              && store.isSubscriptionDateVisible(for: accB))
+        Thread.sleep(forTimeInterval: 0.6)
+        store.showSubscriptionDates = false
+        store.toggleSubscriptionDate(for: accA)
+        check("Gesture with master OFF reveals only that card",
+              store.showSubscriptionDates && store.isSubscriptionDateVisible(for: accA)
+              && store.accounts.allSatisfy { $0.id == accA.id || !store.isSubscriptionDateVisible(for: $0) })
+        store.showSubscriptionDates = savedShowFlag
+        store.restoreHiddenSubscriptionsForTest(savedHiddenSet)
     }
 
     /// An empty folder of our own, so no agent picks up a project's files or rules.

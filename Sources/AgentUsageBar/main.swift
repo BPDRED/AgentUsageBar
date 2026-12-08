@@ -519,7 +519,7 @@ if CommandLine.arguments.contains("--test-autostart") {
         store.isPanelOpen = savedPanelOpen
         store.refreshMinutes = savedRefreshMinutes
 
-        AutoStart.runSubscriptionSelfTests(check)
+        AutoStart.runSubscriptionSelfTests(store: store, check)
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
