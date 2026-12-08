@@ -64,18 +64,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         changes = store.objectWillChange.sink { [weak self] _ in
             self?.scheduleLabelUpdate()
         }
+        // A finished manual Refresh redraws the label, tooltip and transition timer in full.
+        manualRefreshes = store.$manualRefreshRevision.dropFirst().removeDuplicates().sink { [weak self] _ in
+            self?.forceNextLabelUpdate = true
+            self?.scheduleLabelUpdate()
+        }
     }
 
     private var lastSnapshot: MenuBarSnapshot?
     private var lastTooltip: String?
+    private var manualRefreshes: AnyCancellable?
+    private var forceNextLabelUpdate = false
 
+    /// Runs on the next runloop turn, after the store has finished updating (publishers fire on willSet).
     private func scheduleLabelUpdate() {
         guard !pendingLabelUpdate else { return }
         pendingLabelUpdate = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pendingLabelUpdate = false
-            self.updateLabel(force: false)
+            let force = self.forceNextLabelUpdate
+            self.forceNextLabelUpdate = false
+            self.updateLabel(force: force)
         }
     }
 
@@ -87,11 +97,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if force || snapshot != lastSnapshot || item.button?.image == nil {
             lastSnapshot = snapshot
             item.button?.image = MenuBarLabel.renderAdaptive(snapshot)
-            let tip = store.menuBarTooltip
-            if tip != lastTooltip {
-                lastTooltip = tip
-                item.button?.toolTip = tip
-            }
+        }
+        // The tooltip can change while the bitmap stays the same.
+        let tip = store.menuBarTooltip
+        if force || tip != lastTooltip {
+            lastTooltip = tip
+            item.button?.toolTip = tip
         }
         scheduleNextLabelTick(now: now)
     }
@@ -449,6 +460,141 @@ if CommandLine.arguments.contains("--test-autostart") {
         store.updateDepletedLockout(accountId: "test.agy2", report: agResetUsed, now: t0.addingTimeInterval(600))
         let clearedByReset = !store.effectiveSessionDepletion(for: "test.agy2", session: agResetUsed.windows.first, now: t0.addingTimeInterval(600)).isDepleted
         check("Antigravity lockout clears when reset restores quota near 100%", clearedByReset)
+
+        store.updateDepletedLockout(accountId: "test.codex.free", report: report(.codex, "codex.primary", used: 100, resets: lockoutEnd), now: t0)
+        let codexFree = report(.codex, "codex.primary", used: 30, resets: nil)
+        store.updateDepletedLockout(accountId: "test.codex.free", report: codexFree, now: t0.addingTimeInterval(600))
+        check("Lockout clears when a fresh reading shows no running window",
+              !store.effectiveSessionDepletion(for: "test.codex.free", session: codexFree.windows.first, now: t0.addingTimeInterval(600)).isDepleted)
+
+        // Manual Refresh (force) and the auto-start line. Let any background check finish first,
+        // so its own evaluation can't send in the middle of these checks.
+        let settle = Date().addingTimeInterval(40)
+        while store.isRefreshing, Date() < settle { pump() }
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        let realNow = Date()
+        let codexFreeNow = report(.codex, "codex.primary", used: 0, resets: nil)
+
+        // The real lookup: the default account's reading and its own switch. Saved switches are restored.
+        if let defaultCodex = store.useDefaultReadingForTest(codexFreeNow), !store.isAccountHidden(defaultCodex) {
+            let savedDisabled = store.disabledAutoStartAccountIdsForTest
+            let savedCodexFlag = store.autoStartCodex
+            store.autoStartCodex = true
+            store.disabledAutoStartAccountIdsForTest = savedDisabled.subtracting([defaultCodex.id])
+            store.evaluateAutoStart(now: Date()); pump()
+            check("Default account's free reading is started", sent.items == ["codex:codex.primary"])
+
+            store.resetAutoStartHistoryForTest(); sent.clear()
+            store.setLastStartForTest("codex.primary", at: Date().addingTimeInterval(-600))
+            store.setReadFailedForTest(defaultCodex.id, true)
+            store.evaluateAutoStart(now: Date(), force: true); pump()
+            check("Manual Refresh doesn't resend on a reading kept from before a failed read", sent.items.isEmpty)
+            store.resetAutoStartHistoryForTest(); sent.clear()
+            store.setLastFailureForTest("codex.primary", at: Date())
+            store.evaluateAutoStart(now: Date(), force: true); pump()
+            check("Manual Refresh keeps the failure backoff when the read failed",
+                  sent.items.isEmpty && store.hasLastFailureForTest("codex.primary"))
+            store.setReadFailedForTest(defaultCodex.id, false)
+
+            store.resetAutoStartHistoryForTest(); sent.clear()
+            store.setAutoStart(defaultCodex, false); pump()
+            check("Default card's own switch stops auto-start and clears the line",
+                  sent.items.isEmpty && store.autoStartStatus[.codex] == nil)
+            store.autoStartCodex = false
+            store.setLastStartForTest("codex.primary", at: Date())
+            store.setAutoStart(defaultCodex, true); pump()
+            check("Default card's switch turns auto-start back on", store.autoStarts(defaultCodex) && store.autoStartCodex)
+
+            store.disabledAutoStartAccountIdsForTest = savedDisabled
+            store.autoStartCodex = savedCodexFlag
+            store.resetAutoStartHistoryForTest(); sent.clear()
+        } else {
+            print("SKIP default Codex account is removed or hidden; real auto-start lookup not checked")
+        }
+
+        store.setLastFailureForTest("codex.primary", at: realNow)
+        store.evaluateForTest([codexFreeNow], now: realNow); pump()
+        check("Automatic check keeps the 30-minute failure backoff", sent.items.isEmpty)
+        store.evaluateForTest([codexFreeNow], now: realNow, force: true); pump()
+        check("Manual Refresh clears the failure backoff and retries the free window",
+              sent.items == ["codex:codex.primary"] && !store.hasLastFailureForTest("codex.primary"))
+        check("Manual Refresh retry shows the fresh started line",
+              store.autoStartStatus[.codex]?.hasPrefix("Auto-start: started ") == true)
+
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        store.setLastStartForTest("codex.primary", at: realNow.addingTimeInterval(-600))
+        store.evaluateForTest([codexFreeNow], now: realNow); pump()
+        check("Automatic check trusts a recent start", sent.items.isEmpty)
+        store.evaluateForTest([codexFreeNow], now: realNow, force: true); pump()
+        check("Manual Refresh resends for a confirmed-free window despite a stale start", sent.items == ["codex:codex.primary"])
+
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        store.setLastStartForTest("codex.primary", at: Date())
+        store.evaluateForTest([codexFreeNow], now: realNow, force: true); pump()
+        check("Manual Refresh doesn't resend within the grace after a start", sent.items.isEmpty)
+
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        let runningReset = realNow.addingTimeInterval(3 * 3600)
+        store.setLastStartForTest("codex.primary", at: realNow.addingTimeInterval(-600))
+        store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: runningReset)], now: realNow, force: true); pump()
+        check("Manual Refresh leaves a running window alone", sent.items.isEmpty)
+
+        store.setAutoStartStatusForTest(.codex, "Auto-start: started 5-hour session at 09:00")
+        store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: runningReset)], now: realNow); pump()
+        check("Stale started line becomes the next window time",
+              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.clock(runningReset))")
+        store.setAutoStart(.codex, false)
+        check("Turning auto-start off clears the line", store.autoStartStatus[.codex] == nil)
+        store.setAutoStart(.codex, true)
+        check("Turning auto-start back on shows the next window",
+              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.clock(runningReset))")
+        store.evaluateForTest([], now: realNow); pump()
+        check("Agent without a reading has no stale line", store.autoStartStatus[.codex] == nil)
+        store.resetAutoStartHistoryForTest(); sent.clear()
+
+        store.setAutoStartStatusForTest(.codex, "Auto-start: Codex couldn't send the starting message (exit 1).")
+        let weeklyOnly = ProviderReport(provider: .codex, windows: [UsageWindow(id: "codex.secondary", title: "Weekly",
+                                                                                 usedPercent: 10, resetsAt: runningReset)])
+        store.evaluateForTest([weeklyOnly], now: realNow); pump()
+        check("Failure line mentioning \"starting\" clears when nothing is startable", store.autoStartStatus[.codex] == nil)
+
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        store.setLastStartForTest("ag.gemini-5h", at: realNow.addingTimeInterval(-600))
+        let lowUsageRunning = report(.antigravity, "ag.gemini-5h", used: 0.2, resets: realNow.addingTimeInterval(4 * 3600))
+        store.evaluateForTest([lowUsageRunning], now: realNow, force: true); pump()
+        check("Manual Refresh doesn't resend into a running window under 0.5%", sent.items.isEmpty)
+
+        store.resetAutoStartHistoryForTest(); sent.clear()
+        store.setAutoStartStatusForTest(.codex, "Auto-start: started 5-hour session at 09:00")
+        store.setLastStartForTest("codex.primary", at: realNow.addingTimeInterval(-600))
+        store.evaluateForTest([codexFreeNow], now: realNow); pump()
+        check("Old started line clears when there is no reset time", sent.items.isEmpty && store.autoStartStatus[.codex] == nil)
+
+        store.setAutoStartStatusForTest(.codex, "Auto-start: Codex not found.")
+        store.setLastFailureForTest("codex.primary", at: realNow.addingTimeInterval(-31 * 60))
+        store.evaluateForTest([codexFreeNow], now: realNow); pump()
+        check("Failure line older than 30 minutes clears when there is no reset time",
+              sent.items.isEmpty && store.autoStartStatus[.codex] == nil)
+        store.resetAutoStartHistoryForTest(); sent.clear()
+
+        // Queued manual Refresh while a background check runs (no real fetch in test mode).
+        let revisionBefore = store.manualRefreshRevision
+        store.beginRefreshForTest(forced: false)
+        store.refresh(force: false)
+        check("Background refresh during a refresh is not queued", !store.hasPendingForcedRefreshForTest)
+        store.refresh(force: true)
+        check("Manual Refresh during a background check is queued, not dropped",
+              store.hasPendingForcedRefreshForTest && store.isManualRefreshActive)
+        store.endRefreshForTest(wasForced: false)
+        check("Queued manual Refresh runs when the check ends",
+              store.queuedForcedRefreshRunsForTest == 1 && !store.hasPendingForcedRefreshForTest && !store.isManualRefreshActive)
+        store.beginRefreshForTest(forced: true)
+        store.refresh(force: true)
+        check("Second manual Refresh during a manual one is not queued again", !store.hasPendingForcedRefreshForTest)
+        store.endRefreshForTest(wasForced: true)
+        check("Finished manual Refresh bumps the redraw revision",
+              store.manualRefreshRevision == revisionBefore + 1 && store.queuedForcedRefreshRunsForTest == 1
+              && !store.isRefreshing && !store.isManualRefreshActive)
 
         // Verify quantized MenuBarAgentSegment equality across different sub-minute timestamps.
         let segA = store.menuBarSnapshot(now: t0)

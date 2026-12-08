@@ -197,6 +197,13 @@ final class UsageStore: ObservableObject {
     @Published private(set) var reports: [Provider: ProviderReport] = [:]
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastRefresh: Date?
+    /// True while a manual (forced) refresh runs or waits for the current one to finish.
+    @Published private(set) var isManualRefreshActive = false
+    /// Bumped each time a manual (forced) refresh finishes, so the menu bar redraws at once.
+    @Published private(set) var manualRefreshRevision = 0
+    /// A manual refresh asked for while another refresh was running; it runs right after.
+    private var pendingForcedRefresh = false
+    private var currentRefreshIsForced = false
 
     @AppStorage("enabled.claude") var claudeEnabled = true { willSet { objectWillChange.send() } }
     @AppStorage("enabled.codex") var codexEnabled = true { willSet { objectWillChange.send() } }
@@ -381,7 +388,8 @@ final class UsageStore: ObservableObject {
     private var depletedLockoutUntil: [String: Date] = [:]
     /// Failed attempts back off, so a missing sign-in isn't retried every refresh.
     private var lastFailures: [String: Date] = [:]
-    private var starting: Set<String> = []
+    /// Starting messages being sent right now: window id → agent.
+    private var starting: [String: Provider] = [:]
     private var nextCheck: Timer?
     private var lastAccountCheckedAt: [String: Date] = [:]
     private var accountFailureCounts: [String: Int] = [:]
@@ -651,72 +659,194 @@ final class UsageStore: ObservableObject {
         lastStarts = [:]
         lastFailures.removeAll()
         starting.removeAll()
+        autoStartStatus.removeAll()
     }
 
-    /// Self-test only: use these readings and evaluate once, as of `now`.
-    func evaluateForTest(_ fake: [ProviderReport], now: Date) {
+    /// Self-test only: use these readings (as the default accounts' readings) and evaluate once, as of `now`.
+    func evaluateForTest(_ fake: [ProviderReport], now: Date, force: Bool = false) {
         reports = Dictionary(fake.map { ($0.provider, $0) }, uniquingKeysWith: { $1 })
-        evaluateAutoStart(now: now)
+        autoStartReportsOverrideForTest = reports
+        evaluateAutoStart(now: now, force: force)
     }
 
-    func evaluateAutoStart(now: Date = Date()) {
+    /// Self-test only: pretend a start was confirmed at `date`.
+    func setLastStartForTest(_ windowID: String, at date: Date) {
+        var starts = lastStarts
+        starts[windowID] = date
+        lastStarts = starts
+    }
+
+    /// Self-test only: pretend a start failed at `date`.
+    func setLastFailureForTest(_ windowID: String, at date: Date) {
+        lastFailures[windowID] = date
+    }
+
+    func hasLastFailureForTest(_ windowID: String) -> Bool { lastFailures[windowID] != nil }
+
+    func setAutoStartStatusForTest(_ provider: Provider, _ text: String?) {
+        autoStartStatus[provider] = text
+    }
+
+    /// Self-test only: give the default account this reading and evaluate through the real lookup.
+    func useDefaultReadingForTest(_ report: ProviderReport) -> ConnectedAccount? {
+        autoStartReportsOverrideForTest = nil
+        guard let account = accounts(for: report.provider).first(where: \.isDefault) else { return nil }
+        accountReports[account.id] = report
+        return account
+    }
+
+    func setReadFailedForTest(_ accountId: String, _ failed: Bool) {
+        if failed { failedReadAccountIds.insert(accountId) } else { failedReadAccountIds.remove(accountId) }
+    }
+
+    var disabledAutoStartAccountIdsForTest: Set<String> {
+        get { disabledAutoStartAccountIds }
+        set { disabledAutoStartAccountIds = newValue }
+    }
+
+    /// Self-test only: readings used by `evaluateAutoStart` instead of the default accounts'.
+    private var autoStartReportsOverrideForTest: [Provider: ProviderReport]?
+
+    /// A manual Refresh resends a free window's message unless one was sent this recently
+    /// (the account may not have counted it yet).
+    static let forcedRestartGrace: TimeInterval = 120
+
+    /// The reading auto-start acts on: the default account's, because the starting message is
+    /// always sent through the default CLI sign-in. Nil when that account is gone, hidden, or opted out.
+    private func autoStartReport(for provider: Provider) -> ProviderReport? {
+        if let override = autoStartReportsOverrideForTest { return override[provider] }
+        guard let account = accounts(for: provider).first(where: \.isDefault),
+              autoStarts(account), !isAccountHidden(account) else { return nil }
+        return accountReports[account.id]
+    }
+
+    /// Whether the default account's last read succeeded (a failed read keeps the older reading).
+    private func autoStartReportIsFresh(for provider: Provider) -> Bool {
+        if autoStartReportsOverrideForTest != nil { return true }
+        guard let account = accounts(for: provider).first(where: \.isDefault) else { return false }
+        return !failedReadAccountIds.contains(account.id)
+    }
+    private var failedReadAccountIds: Set<String> = []
+
+    /// Starts every free 5-hour window and refreshes each agent's auto-start line.
+    /// `force` (manual Refresh) drops failure backoffs and stale "already started" marks for
+    /// windows that are confirmed free, so the starting message is sent again right away.
+    func evaluateAutoStart(now: Date = Date(), force: Bool = false) {
         guard runsAutoStart else { return }
         var next: Date?
-        for provider in enabledProviders where autoStarts(provider) {
-            guard let report = reports[provider] else { continue }
+        for provider in Provider.allCases {
+            guard isEnabled(provider), autoStarts(provider), let report = autoStartReport(for: provider) else {
+                setAutoStartStatus(provider, nil)
+                continue
+            }
             let windows = AutoStart.startable(report)
-            if windows.isEmpty, report.problem != nil { continue }
+            if windows.isEmpty {
+                // Nothing this app can start; drop any old line unless a send is still running.
+                if !starting.values.contains(provider) { setAutoStartStatus(provider, nil) }
+                continue
+            }
+            // Only a reading from this check proves the window is free; a kept older one doesn't.
+            let readingIsFresh = autoStartReportIsFresh(for: provider)
+            var nextReset: Date?
             for window in windows {
                 let key = window.id
+                let isFree = AutoStart.isFree(window, now: now)
+                // Manual Refresh retries a window this check read as free: drop its failure backoff,
+                // and forget an earlier start that didn't hold. A window with a future reset time may be
+                // running at under 0.5%, so its start record stays and keeps it from being sent twice.
+                if force, isFree, readingIsFresh, starting[key] == nil {
+                    lastFailures[key] = nil
+                    let noRunningWindow = window.resetsAt.map { $0 <= now } ?? true
+                    if noRunningWindow, let previous = lastStarts[key],
+                       now.timeIntervalSince(previous) >= Self.forcedRestartGrace {
+                        var starts = lastStarts
+                        starts[key] = nil
+                        lastStarts = starts
+                    }
+                }
                 let started = lastStarts[key]
                 let due = started.map { now.timeIntervalSince($0) >= AutoStart.window - 120 } ?? true
                 let backedOff = lastFailures[key].map { now.timeIntervalSince($0) < 30 * 60 } ?? false
-                if AutoStart.isFree(window, now: now), due, !backedOff, !starting.contains(key) {
+                if isFree, due, !backedOff, starting[key] == nil {
                     start(provider, windowID: key, title: window.title)
                 }
                 // Check again right after this window's reset (or the one we started ends).
                 let candidates = [window.resetsAt, started?.addingTimeInterval(AutoStart.window)].compactMap { $0 }
                 if let soonest = candidates.filter({ $0 > now }).min() { next = min(next ?? soonest, soonest) }
-                if let resets = window.resetsAt, resets > now, autoStartStatus[provider] == nil {
-                    autoStartStatus[provider] = "Auto-start: next window at \(Format.clock(resets))"
-                }
+                if let resets = window.resetsAt, resets > now { nextReset = min(nextReset ?? resets, resets) }
+            }
+            // One line per agent, by priority: starting > recent failure > next window > fresh start > none.
+            if starting.values.contains(provider) { continue }
+            // A failure only matters for a window that is still free (and so still waiting to be started).
+            let failing = windows.contains { window in
+                AutoStart.isFree(window, now: now)
+                    && (lastFailures[window.id].map { now.timeIntervalSince($0) < 30 * 60 } ?? false)
+            }
+            if failing, autoStartStatus[provider] != nil { continue }
+            if let nextReset {
+                setAutoStartStatus(provider, "Auto-start: next window at \(Format.clock(nextReset))")
+                continue
+            }
+            // No reset time to show: keep "started …" only briefly, while the account counts the message.
+            let justStarted = windows.contains { window in
+                lastStarts[window.id].map { now.timeIntervalSince($0) < Self.forcedRestartGrace } ?? false
+            }
+            if !justStarted || autoStartStatus[provider]?.hasPrefix("Auto-start: started ") != true {
+                setAutoStartStatus(provider, nil)
             }
         }
         nextCheck?.invalidate()
         nextCheckDate = next.map { $0.addingTimeInterval(15) }
         if let next, !testMode, !isSleeping {
             let t = Timer.scheduledTimer(withTimeInterval: max(15, next.timeIntervalSinceNow + 15), repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.refresh(force: false) }
+                Task { @MainActor in self?.refreshForAutoStart() }
             }
             t.tolerance = 10
             nextCheck = t
         }
     }
 
+    /// A scheduled auto-start check: the default accounts are read even when a slow cadence
+    /// would otherwise skip a closed agent, so a renewed window is seen (and started) on time.
+    private func refreshForAutoStart() {
+        for account in accounts where account.isDefault && autoStarts(account.provider) {
+            lastAccountCheckedAt[account.id] = nil
+        }
+        refresh(force: false)
+    }
+
     private func start(_ provider: Provider, windowID: String, title: String) {
-        starting.insert(windowID)
+        starting[windowID] = provider
         autoStartStatus[provider] = "Auto-start: starting \(title)…"
         Task {
             let send = sender
             let result = await runBlocking { send(provider, windowID) }
-            starting.remove(windowID)
+            starting[windowID] = nil
+            // Turned off while sending: keep the record, but show no line.
+            let showsLine = isEnabled(provider) && autoStarts(provider)
             switch result {
             case .success:
                 var starts = lastStarts
                 starts[windowID] = Date()
                 lastStarts = starts
                 lastFailures[windowID] = nil
-                autoStartStatus[provider] = "Auto-start: started \(title) at \(Format.clock(Date()))"
+                setAutoStartStatus(provider, showsLine ? "Auto-start: started \(title) at \(Format.clock(Date()))" : nil)
+                guard showsLine else { return }
                 // Read the new reset time once the account has counted the message.
                 guard runsAutoStart, !testMode else { return }
                 try? await Task.sleep(for: .seconds(45))
                 guard !isSleeping, !isScreenLocked else { return }
-                refresh(force: false)
+                refreshForAutoStart()
             case .failure(let problem):
                 lastFailures[windowID] = Date()
-                autoStartStatus[provider] = "Auto-start: \(problem)"
+                setAutoStartStatus(provider, showsLine ? "Auto-start: \(problem)" : nil)
             }
         }
+    }
+
+    /// Publishes only real changes, so routine checks don't redraw the panel and menu bar.
+    private func setAutoStartStatus(_ provider: Provider, _ text: String?) {
+        if autoStartStatus[provider] != text { autoStartStatus[provider] = text }
     }
 
     func isEnabled(_ provider: Provider) -> Bool {
@@ -769,7 +899,15 @@ final class UsageStore: ObservableObject {
     /// checks open/running providers on slower cadences, and throttles closed providers to 15 minutes on `5m+`.
     /// Manual refresh (`force: true`, triggered by the Refresh button / ⌘R) overrides all throttles and caches.
     func refresh(force: Bool = false) {
-        guard !isRefreshing else { return }
+        guard !isRefreshing else {
+            // A manual Refresh during a background check runs as soon as that check ends,
+            // instead of being dropped. One already-running manual refresh is enough.
+            if force, !currentRefreshIsForced {
+                pendingForcedRefresh = true
+                isManualRefreshActive = true
+            }
+            return
+        }
         if force {
             isSleeping = false
             isScreenLocked = false
@@ -784,14 +922,27 @@ final class UsageStore: ObservableObject {
             syncConnectedAccounts()
             accountFailureCounts.removeAll()
             accountBackoffUntil.removeAll()
+            // Drop lockouts whose 5-hour window already ended, even for accounts that fail to read.
+            persistDepletedLockouts()
         }
 
         let running = force ? Set<Provider>() : RunningApps.activeProviders()
         let targets = accountsDueForRefresh(force: force, running: running, now: now)
 
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else {
+            // Nothing to read now, but a window may still have renewed since the last reading.
+            evaluateAutoStart(force: force)
+            if force {
+                isManualRefreshActive = false
+                lastRefresh = now
+                manualRefreshRevision &+= 1
+            }
+            return
+        }
 
         isRefreshing = true
+        currentRefreshIsForced = force
+        if force { isManualRefreshActive = true }
         let forceResets = force
         let forceMetadata = force
         Task {
@@ -802,6 +953,7 @@ final class UsageStore: ObservableObject {
             for (account, report) in fresh {
                 lastAccountCheckedAt[account.id] = finishedAt
                 if report.windows.isEmpty && report.problem != nil {
+                    failedReadAccountIds.insert(account.id)
                     let count = (accountFailureCounts[account.id] ?? 0) + 1
                     accountFailureCounts[account.id] = count
                     let backoffSeconds: TimeInterval = min(30 * 60, count == 1 ? 120 : (count == 2 ? 300 : 900))
@@ -811,6 +963,7 @@ final class UsageStore: ObservableObject {
                         nextAccountReports[account.id] = report
                     }
                 } else {
+                    failedReadAccountIds.remove(account.id)
                     accountFailureCounts[account.id] = 0
                     accountBackoffUntil.removeValue(forKey: account.id)
                     nextAccountReports[account.id] = report
@@ -826,10 +979,38 @@ final class UsageStore: ObservableObject {
             accountReports = nextAccountReports.filter { validIds.contains($0.key) }
             rebuildProviderReports()
             lastRefresh = finishedAt
-            isRefreshing = false
-            evaluateAutoStart()
+            evaluateAutoStart(force: force)
+            endRefresh(wasForced: force)
         }
     }
+
+    /// Marks the current refresh done and runs a manual Refresh that was queued behind it.
+    private func endRefresh(wasForced: Bool) {
+        isRefreshing = false
+        currentRefreshIsForced = false
+        if wasForced { manualRefreshRevision &+= 1 }
+        guard pendingForcedRefresh else {
+            isManualRefreshActive = false
+            return
+        }
+        pendingForcedRefresh = false
+        if testMode {
+            queuedForcedRefreshRunsForTest += 1
+            isManualRefreshActive = false
+        } else {
+            refresh(force: true)
+        }
+    }
+
+    /// Self-test seams for the queued manual refresh (no real fetch is started in test mode).
+    private(set) var queuedForcedRefreshRunsForTest = 0
+    var hasPendingForcedRefreshForTest: Bool { pendingForcedRefresh }
+    func beginRefreshForTest(forced: Bool) {
+        isRefreshing = true
+        currentRefreshIsForced = forced
+        if forced { isManualRefreshActive = true }
+    }
+    func endRefreshForTest(wasForced: Bool) { endRefresh(wasForced: wasForced) }
 
     private func persistDepletedLockouts() {
         let now = Date()
@@ -855,8 +1036,10 @@ final class UsageStore: ObservableObject {
             } else if let s = session {
                 let remaining = max(0.0, min(100.0, 100.0 - s.usedPercent))
                 let advancedWindow = s.resetsAt.map { $0.timeIntervalSince(lockedUntil) > 300 } ?? false
-                if remaining >= 50.0 || advancedWindow {
-                    // A reset was used or a new 5-hour window started.
+                // No reset time and not used up: no window is running, so the quota is free again.
+                let notRunning = s.resetsAt == nil && s.usedPercent < 99.5
+                if remaining >= 50.0 || advancedWindow || notRunning {
+                    // A reset was used, a new 5-hour window started, or the window is free.
                     next = nil
                 }
             }
@@ -1255,6 +1438,14 @@ final class UsageStore: ObservableObject {
     }
 
     func setAutoStart(_ account: ConnectedAccount, _ value: Bool) {
+        // The default card's switch can turn auto-start back on even when the agent-wide switch is off.
+        if value, account.isDefault, !autoStarts(account.provider) {
+            switch account.provider {
+            case .claude: autoStartClaude = true
+            case .codex: autoStartCodex = true
+            case .antigravity: autoStartAntigravity = true
+            }
+        }
         var disabled = disabledAutoStartAccountIds
         if value {
             disabled.remove(account.id)

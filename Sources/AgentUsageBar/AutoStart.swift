@@ -37,10 +37,20 @@ enum AutoStart {
         switch provider {
         case .codex:
             guard let exe = CodexReader.executable(home: home) else { return .failure("Codex not found.") }
-            let arguments = ["-c", "features.plugins=false", "-c", "model_reasoning_effort=\"low\"", "exec",
-                             "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "-s", "read-only",
-                             "-C", folder.path, prompt]
-            return run(exe, arguments, CodexReader.environment(for: exe, home: home), in: folder) { status, _ in
+            func arguments(ignoreRules: Bool) -> [String] {
+                ["-c", "features.plugins=false", "-c", "model_reasoning_effort=\"low\"", "exec",
+                 "--ephemeral", "--skip-git-repo-check"] + (ignoreRules ? ["--ignore-rules"] : [])
+                    + ["-s", "read-only", "-C", folder.path, prompt]
+            }
+            let environment = CodexReader.environment(for: exe, home: home)
+            var rejectedFlags = false
+            let first = run(exe, arguments(ignoreRules: true), environment, in: folder) { status, _ in
+                rejectedFlags = status == 2
+                return status == 0 ? nil : "Codex couldn't send the starting message (exit \(status))."
+            }
+            // Exit 2 is a command-line usage error (nothing was sent): older Codex builds lack `--ignore-rules`.
+            guard rejectedFlags else { return first }
+            return run(exe, arguments(ignoreRules: false), environment, in: folder) { status, _ in
                 status == 0 ? nil : "Codex couldn't send the starting message (exit \(status))."
             }
         case .antigravity:

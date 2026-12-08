@@ -210,7 +210,8 @@ struct UsagePanel: View {
 
     private func dashboardBody(_ t: PanelTheme) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            let now = context.date
+            // A finished refresh redraws at its own time, not the last 30-second tick.
+            let now = max(context.date, store.lastRefresh ?? context.date)
             if store.panelTab == .priority {
                 priorityView(t, now: now)
                     .transition(.opacity)
@@ -308,7 +309,8 @@ struct UsagePanel: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.isRefreshing)
+                    // A background check doesn't block a manual Refresh: it is queued right after.
+                    .disabled(store.isManualRefreshActive)
                     .help("Refresh now")
                     .keyboardShortcut("r")
                 } else {
