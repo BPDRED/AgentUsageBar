@@ -153,6 +153,21 @@ enum ResetLedger {
 }
 
 enum ClaudeResets {
+    /// Looks up Claude Code's token at most once, on first use, for the requests of a single
+    /// `ClaudeReader.read`. Created there as a local and dropped when it returns; never saved.
+    final class TokenLookup {
+        private var looked = false
+        private var token: String?
+
+        func get() -> String? {
+            if !looked {
+                looked = true
+                token = ClaudeResets.accessToken()
+            }
+            return token
+        }
+    }
+
     static let timeout: TimeInterval = 15
     private static let cacheKey = "claude.bankedResets.cache.v1"
     private static let fetchedAtKey = "claude.bankedResets.fetchedAt.v1"
@@ -194,7 +209,8 @@ enum ClaudeResets {
         UserDefaults.standard.removeObject(forKey: backoffUntilKey)
     }
 
-    static func read(cliExecutable: URL, now: Date = Date(), force: Bool = false) -> [BankedReset]? {
+    static func read(cliExecutable: URL, now: Date = Date(), force: Bool = false,
+                     tokens: TokenLookup = TokenLookup()) -> [BankedReset]? {
         let existing = cached(now: now)
         let lastLedgerCheck = ResetLedger.lastChecked(provider: .claude)?.timeIntervalSince1970 ?? 0
         let fetchedAt = max(lastLedgerCheck, UserDefaults.standard.double(forKey: fetchedAtKey))
@@ -208,37 +224,16 @@ enum ClaudeResets {
             return existing
         }
 
-        guard let token = accessToken() else {
+        guard let token = tokens.get() else {
             if !force {
                 UserDefaults.standard.set(now.addingTimeInterval(300).timeIntervalSince1970, forKey: backoffUntilKey)
             }
             return existing
         }
-        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")!)
-        request.timeoutInterval = timeout
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        request.setValue("cli", forHTTPHeaderField: "x-app")
-        request.setValue("claude-cli/\(version(of: cliExecutable)) (external, cli)", forHTTPHeaderField: "User-Agent")
-
-        let done = DispatchSemaphore(value: 0)
-        var body: Data?
-        var statusCode = 0
-        var retryAfterSeconds: TimeInterval?
-        let task = session.dataTask(with: request) { data, response, _ in
-            if let http = response as? HTTPURLResponse {
-                statusCode = http.statusCode
-                if let rawRetry = http.value(forHTTPHeaderField: "Retry-After"), let val = TimeInterval(rawRetry) {
-                    retryAfterSeconds = val
-                }
-            }
-            if statusCode == 200 { body = data }
-            done.signal()
-        }
-        task.resume()
-        if done.wait(timeout: .now() + timeout + 2) == .timedOut {
-            task.cancel()
-        }
+        let (statusCode, body, retryAfterSeconds) = get(
+            "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
+            token: token, cliExecutable: cliExecutable, timeout: timeout
+        )
         guard let body,
               let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
               let status = json["cedar_ember"] as? [String: Any] else {
@@ -252,6 +247,119 @@ enum ClaudeResets {
         let parsed = grants(status, now: now)
         saveCache(parsed, now: now)
         return parsed
+    }
+
+    /// A GET with Claude Code's own headers. Returns the status, the body when 200, and any Retry-After.
+    private static func get(_ urlString: String, token: String, cliExecutable: URL,
+                            timeout: TimeInterval) -> (status: Int, body: Data?, retryAfter: TimeInterval?) {
+        guard let url = URL(string: urlString) else { return (0, nil, nil) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        request.setValue("cli", forHTTPHeaderField: "x-app")
+        request.setValue("claude-cli/\(version(of: cliExecutable)) (external, cli)", forHTTPHeaderField: "User-Agent")
+
+        final class Box: @unchecked Sendable {
+            var body: Data?
+            var status = 0
+            var retryAfter: TimeInterval?
+        }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: request) { data, response, _ in
+            if let http = response as? HTTPURLResponse {
+                box.status = http.statusCode
+                if let rawRetry = http.value(forHTTPHeaderField: "Retry-After"), let val = TimeInterval(rawRetry) {
+                    box.retryAfter = val
+                }
+            }
+            if box.status == 200 { box.body = data }
+            done.signal()
+        }
+        task.resume()
+        if done.wait(timeout: .now() + timeout + 2) == .timedOut {
+            task.cancel()
+            return (0, nil, nil)
+        }
+        return (box.status, box.body, box.retryAfter)
+    }
+
+    // MARK: Subscription renewal / trial end
+
+    static let profileTimeout: TimeInterval = 8
+    private static let trialEndsAtKey = "claude.profile.trialEndsAt.v1"
+    private static let subscriptionCreatedAtKey = "claude.profile.subscriptionCreatedAt.v1"
+    private static let profileFetchedAtKey = "claude.profile.fetchedAt.v1"
+    private static let profileBackoffUntilKey = "claude.profile.backoffUntil.v1"
+
+    /// The next date the default Claude account's plan ends or renews, from the cached profile.
+    /// A trial end is exact; a monthly renewal is projected from the subscription start.
+    static func cachedSubscriptionExpiry(now: Date = Date()) -> (date: Date, isEstimate: Bool)? {
+        let defaults = UserDefaults.standard
+        let trial = defaults.double(forKey: trialEndsAtKey)
+        let created = defaults.double(forKey: subscriptionCreatedAtKey)
+        let calendar = Calendar.current
+        if trial > 0 {
+            let trialEnd = Date(timeIntervalSince1970: trial)
+            // Once a trial is over, a paid subscription (if any) takes over.
+            if created <= 0 || calendar.startOfDay(for: trialEnd) >= calendar.startOfDay(for: now) {
+                return (trialEnd, false)
+            }
+        }
+        guard created > 0 else { return nil }
+        return (nextMonthlyRenewal(from: Date(timeIntervalSince1970: created), now: now, calendar: calendar), true)
+    }
+
+    /// Refreshes the profile at most once a day (or on manual Refresh), then answers from the cache.
+    /// Fail-silent: a failed request backs off and keeps whatever was cached.
+    static func subscriptionExpiry(cliExecutable: URL, now: Date = Date(), force: Bool = false,
+                                   tokens: TokenLookup = TokenLookup()) -> (date: Date, isEstimate: Bool)? {
+        let defaults = UserDefaults.standard
+        let fetchedAt = defaults.double(forKey: profileFetchedAtKey)
+        let backoffUntil = defaults.double(forKey: profileBackoffUntilKey)
+        let fresh = fetchedAt > 0 && now.timeIntervalSince1970 - fetchedAt >= 0 && now.timeIntervalSince1970 - fetchedAt < cacheTTL
+        let backingOff = backoffUntil > now.timeIntervalSince1970
+        if force || (!fresh && !backingOff) {
+            fetchProfile(cliExecutable: cliExecutable, now: now, tokens: tokens)
+        }
+        return cachedSubscriptionExpiry(now: now)
+    }
+
+    private static func fetchProfile(cliExecutable: URL, now: Date, tokens: TokenLookup) {
+        let defaults = UserDefaults.standard
+        func backOff(_ seconds: TimeInterval) {
+            defaults.set(now.addingTimeInterval(seconds).timeIntervalSince1970, forKey: profileBackoffUntilKey)
+        }
+        guard let token = tokens.get() else { return backOff(30 * 60) }
+        let (status, body, retryAfter) = get("https://api.anthropic.com/api/oauth/profile",
+                                             token: token, cliExecutable: cliExecutable, timeout: profileTimeout)
+        guard let body,
+              let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return backOff(status == 429 ? min(6 * 3600, max(600, retryAfter ?? 1800)) : 30 * 60)
+        }
+        let organization = json["organization"] as? [String: Any]
+        let trial = JSONValue.iso(organization?["claude_code_trial_ends_at"])
+        let created = JSONValue.iso(organization?["subscription_created_at"])
+        if let trial { defaults.set(trial.timeIntervalSince1970, forKey: trialEndsAtKey) } else { defaults.removeObject(forKey: trialEndsAtKey) }
+        if let created { defaults.set(created.timeIntervalSince1970, forKey: subscriptionCreatedAtKey) } else { defaults.removeObject(forKey: subscriptionCreatedAtKey) }
+        defaults.set(now.timeIntervalSince1970, forKey: profileFetchedAtKey)
+        defaults.removeObject(forKey: profileBackoffUntilKey)
+    }
+
+    /// The first monthly anniversary of `createdAt` falling today or later.
+    /// Each candidate is computed from `createdAt` itself so a 31st start doesn't drift to the 28th.
+    static func nextMonthlyRenewal(from createdAt: Date, now: Date = Date(), calendar: Calendar = .current) -> Date {
+        let today = calendar.startOfDay(for: now)
+        var n = 1
+        while n <= 1200 {
+            if let candidate = calendar.date(byAdding: .month, value: n, to: createdAt),
+               calendar.startOfDay(for: candidate) >= today {
+                return candidate
+            }
+            n += 1
+        }
+        return createdAt
     }
 
     /// One row per reset left in each grant, soonest to expire first.
@@ -279,7 +387,7 @@ enum ClaudeResets {
     }
 
     /// Claude Code's own access token, held in memory for one request.
-    private static func accessToken() -> String? {
+    fileprivate static func accessToken() -> String? {
         let security = URL(fileURLWithPath: "/usr/bin/security")
         guard let (status, output) = Shell.run(security, ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
                                                environment: ["PATH": "/usr/bin:/bin"],

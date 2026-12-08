@@ -8,6 +8,11 @@ private enum AddAccountStep: Equatable {
     case choose, configure
 }
 
+/// How a subscription end is set by hand: a recurring day of the month, or one exact date.
+private enum SubscriptionEditMode: Hashable {
+    case monthly, exact
+}
+
 private let smoothCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
 private let tabCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)
 
@@ -89,6 +94,10 @@ struct UsagePanel: View {
     @State private var editingLabelText = ""
     @State private var renameError: String?
     @State private var pendingDeleteAccountId: String?
+    @State private var editingExpiryAccountId: String?
+    @State private var expiryDraft = Date()
+    @State private var dueDayDraft = 1
+    @State private var expiryEditMode: SubscriptionEditMode = .monthly
     @State private var installedProviders: [Provider] = Provider.allCases
     @State private var launchAtLoginState: Bool = false
 
@@ -191,6 +200,8 @@ struct UsagePanel: View {
         .animation(smoothCurve, value: showPinPicker)
         .animation(smoothCurve, value: store.showAgyThirdParty)
         .animation(smoothCurve, value: pendingDeleteAccountId)
+        .animation(smoothCurve, value: editingExpiryAccountId)
+        .animation(smoothCurve, value: store.showSubscriptionDates)
         .onAppear {
             launchAtLoginState = store.launchAtLogin
         }
@@ -224,6 +235,7 @@ struct UsagePanel: View {
                             } else {
                                 addStep = .choose
                                 editingAccountId = nil
+                                editingExpiryAccountId = nil
                                 renameError = nil
                                 pendingDeleteAccountId = nil
                                 currentView = .dashboard
@@ -1031,6 +1043,10 @@ struct UsagePanel: View {
                     VStack(spacing: 7) {
                         ForEach(store.accounts) { account in
                             connectedCLIRow(account, theme: t)
+                            if editingExpiryAccountId == account.id {
+                                subscriptionExpiryEditor(account, theme: t)
+                                    .transition(.opacity)
+                            }
                         }
                     }
                 }
@@ -1124,6 +1140,8 @@ struct UsagePanel: View {
                         Rectangle().fill(t.divider).frame(height: 1)
 
                         settingsToggleRow("Show account labels", isOn: $store.showAccountLabels, theme: t)
+
+                        settingsToggleRow("Show subscription expiry", isOn: $store.showSubscriptionDates, theme: t)
 
                         HStack {
                             Text("0% reset shows")
@@ -1321,6 +1339,30 @@ struct UsagePanel: View {
                     .buttonStyle(.plain)
                     .help(isHidden ? "Show in bar" : "Hide from bar")
 
+                    let manualDay = store.manualSubscriptionMonthlyDay(for: account)
+                    let manualExpiry = store.manualSubscriptionExpiry(for: account)
+                    Button {
+                        withAnimation(smoothCurve) {
+                            if editingExpiryAccountId == account.id {
+                                editingExpiryAccountId = nil
+                            } else {
+                                pendingDeleteAccountId = nil
+                                openSubscriptionEditor(account)
+                                editingExpiryAccountId = account.id
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(manualDay != nil || manualExpiry != nil ? t.accent : t.muted)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(manualDay.map { "Billed on day \($0) every month (set by you)" }
+                          ?? manualExpiry.map { "Subscription ends \(Format.day($0)) (set by you)" }
+                          ?? "Set subscription due day or date")
+
                     Button {
                         if !isHidden {
                             store.setAutoStart(account, !store.autoStarts(account))
@@ -1349,6 +1391,7 @@ struct UsagePanel: View {
                     Button {
                         withAnimation(smoothCurve) {
                             editingAccountId = nil
+                            editingExpiryAccountId = nil
                             renameError = nil
                             pendingDeleteAccountId = account.id
                         }
@@ -1365,6 +1408,79 @@ struct UsagePanel: View {
                 .transition(.opacity)
             }
         }
+    }
+
+    /// Prepares the Settings editor from what is saved: monthly unless an exact date is set
+    /// (Codex, which reads its own end date, starts on Exact when no monthly day is set).
+    private func openSubscriptionEditor(_ account: ConnectedAccount) {
+        let calendar = Calendar.current
+        let monthly = store.manualSubscriptionMonthlyDay(for: account)
+        let exact = store.manualSubscriptionExpiry(for: account)
+        let effective = store.effectiveSubscriptionExpiry(for: account)?.date
+        expiryDraft = exact ?? effective ?? calendar.date(byAdding: .month, value: 1, to: Date()) ?? Date()
+        dueDayDraft = monthly ?? effective.map { calendar.component(.day, from: $0) } ?? calendar.component(.day, from: Date())
+        if exact != nil {
+            expiryEditMode = .exact
+        } else if monthly != nil {
+            expiryEditMode = .monthly
+        } else {
+            expiryEditMode = account.provider == .codex ? .exact : .monthly
+        }
+    }
+
+    /// Inline row under a connected CLI: a monthly due day or an exact date; save, go back to the read date, or cancel.
+    private func subscriptionExpiryEditor(_ account: ConnectedAccount, theme t: PanelTheme) -> some View {
+        let hasManual = store.hasManualSubscription(for: account)
+        let hasAuto = store.report(for: account)?.subscriptionExpiresAt != nil
+        let close = { withAnimation(smoothCurve) { editingExpiryAccountId = nil } }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                panelSegmented(
+                    options: [(SubscriptionEditMode.monthly, "Monthly"), (.exact, "Exact")],
+                    selection: $expiryEditMode,
+                    theme: t
+                )
+                Spacer(minLength: 4)
+                EditorChip(title: "Save", filled: true, theme: t) {
+                    if expiryEditMode == .monthly {
+                        store.setManualSubscriptionMonthlyDay(dueDayDraft, for: account)
+                    } else {
+                        store.setManualSubscriptionExpiry(expiryDraft, for: account)
+                    }
+                    close()
+                }
+                .help(expiryEditMode == .monthly
+                      ? "Bill on day \(dueDayDraft) every month"
+                      : "Use this date for \(account.provider.displayName) · \(account.label)")
+                EditorChip(title: hasAuto ? "Auto" : "Clear", enabled: hasManual, theme: t) {
+                    store.clearManualSubscription(for: account)
+                    close()
+                }
+                .help(hasAuto ? "Remove your setting and use the date read automatically" : "Remove your setting")
+                EditorChip(title: "Cancel", theme: t) { close() }
+            }
+
+            HStack(spacing: 6) {
+                if expiryEditMode == .monthly {
+                    Text("Due day")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(t.muted)
+                    DueDayStepper(day: $dueDayDraft, theme: t, now: Date())
+                } else {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 10))
+                        .foregroundStyle(t.faint)
+                    DatePicker("", selection: $expiryDraft, displayedComponents: .date)
+                        .datePickerStyle(.compact)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            }
+            .frame(height: 22)
+        }
+        .padding(.leading, 23)
     }
 
     private func commitRename(_ account: ConnectedAccount) {
@@ -1738,9 +1854,20 @@ private struct AccountSectionCard: View {
     let theme: PanelTheme
     let now: Date
 
+    @State private var dueEditorOpen = false
+    @State private var dueDraft = 1
+
+    /// Claude and Antigravity bill monthly with no date this app can always read, so a hold edits the day.
+    private var supportsDueDayEditor: Bool { provider == .claude || provider == .antigravity }
+
     var body: some View {
+        // The header has no buttons, so it takes the gestures directly. The metrics body has
+        // buttons (% / time toggles, the Antigravity ⌄), so its gestures sit on a layer behind
+        // the content: only clicks on empty space reach them, and buttons never also toggle.
         VStack(spacing: 0) {
             headerStrip
+                .contentShape(Rectangle())
+                .modifier(subscriptionGestures)
             Rectangle().fill(theme.cardBorder).frame(height: 1)
             metricsBody
         }
@@ -1858,6 +1985,13 @@ private struct AccountSectionCard: View {
                     UsageMetricRow(window: window, store: store, theme: theme, now: now)
                         .transition(.opacity)
                 }
+                if dueEditorOpen {
+                    dueDayEditor
+                        .transition(.opacity)
+                } else if store.showSubscriptionDates, let subInfo = store.effectiveSubscriptionExpiry(for: account, now: now) {
+                    subscriptionFooter(subInfo)
+                        .transition(.opacity)
+                }
                 ForEach(report.notes, id: \.self) { note in
                     Text(note)
                         .font(.system(size: 10.5))
@@ -1908,7 +2042,162 @@ private struct AccountSectionCard: View {
         .padding(.top, 8)
         .padding(.bottom, hasHiddenAgyModels ? 7 : 9)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.clear
+                .contentShape(Rectangle())
+                .modifier(subscriptionGestures)
+        )
         .background(theme.card)
+    }
+
+    private var subscriptionGestures: SubscriptionGestures {
+        SubscriptionGestures(enabled: !dueEditorOpen, onDoubleClick: toggleDates, onHold: handleHold)
+    }
+
+    /// A quiet centered line: "3 days · Dec 11". Muted red under a week, otherwise faint gray.
+    private func subscriptionFooter(_ subInfo: (date: Date, isManual: Bool, isEstimate: Bool)) -> some View {
+        let label = Format.subscriptionExpiryLabel(until: subInfo.date, now: now)
+        let color: Color = label.isUrgent && !theme.mono
+            ? Color(hex: theme.dark ? 0xc06864 : 0xb85c58).opacity(theme.dark ? 0.56 : 0.52)
+            : theme.faint.opacity(theme.dark ? 0.55 : 0.58)
+        let source = subInfo.isManual ? "Set by you" : (subInfo.isEstimate ? "Estimated monthly renewal · edit in Settings" : nil)
+        let gestureHint = supportsDueDayEditor ? "Double-click to hide · Hold 2s to edit" : "Double-click or hold 2s to hide"
+        let help = ["Subscription \(label.days < 0 ? "ended" : "renews or ends") \(Format.day(subInfo.date))", source, gestureHint]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+
+        // This line sits in front of the body's gesture layer, so it carries its own gestures.
+        return Text(label.text)
+            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 3)
+            .contentShape(Rectangle())
+            .modifier(subscriptionGestures)
+            .help(help)
+    }
+
+    /// Inline "Due day  − 4 +  → Jan 4   Save  Auto  Cancel", opened by a 2s hold.
+    private var dueDayEditor: some View {
+        let hasAuto = report?.subscriptionExpiresAt != nil
+        let hasManual = store.hasManualSubscription(for: account)
+        return HStack(spacing: 5) {
+            Text("Due day")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(theme.muted)
+                .fixedSize()
+            DueDayStepper(day: $dueDraft, theme: theme, now: now)
+            Spacer(minLength: 2)
+            EditorChip(title: "Save", filled: true, theme: theme) {
+                store.setManualSubscriptionMonthlyDay(dueDraft, for: account)
+                closeDueEditor()
+            }
+            .help("Bill on day \(dueDraft) every month")
+            EditorChip(title: hasAuto ? "Auto" : "Clear", enabled: hasManual, theme: theme) {
+                store.clearManualSubscription(for: account)
+                closeDueEditor()
+            }
+            .help(hasAuto ? "Remove your day and use the one read automatically" : "Remove your day")
+            EditorChip(title: "Cancel", theme: theme) {
+                closeDueEditor()
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func toggleDates() {
+        withAnimation(smoothCurve) { store.toggleSubscriptionDates() }
+    }
+
+    /// Hold 2s: edit the due day on Claude / Antigravity while dates are shown; otherwise show or hide them.
+    private func handleHold() {
+        guard store.showSubscriptionDates, supportsDueDayEditor else { return toggleDates() }
+        // While the card still says "Checking…" the editor has nowhere to show.
+        guard report != nil else { return }
+        let calendar = Calendar.current
+        dueDraft = store.manualSubscriptionMonthlyDay(for: account)
+            ?? store.effectiveSubscriptionExpiry(for: account, now: now).map { calendar.component(.day, from: $0.date) }
+            ?? calendar.component(.day, from: now)
+        withAnimation(smoothCurve) { dueEditorOpen = true }
+    }
+
+    private func closeDueEditor() {
+        withAnimation(smoothCurve) { dueEditorOpen = false }
+    }
+}
+
+/// Double-click and 2-second hold on a card. Simultaneous, so buttons inside still get
+/// their normal single clicks; turned off (children only) while an inline editor is open.
+private struct SubscriptionGestures: ViewModifier {
+    let enabled: Bool
+    let onDoubleClick: () -> Void
+    let onHold: () -> Void
+
+    func body(content: Content) -> some View {
+        let mask: GestureMask = enabled ? .all : .subviews
+        content
+            .simultaneousGesture(TapGesture(count: 2).onEnded { onDoubleClick() }, including: mask)
+            .simultaneousGesture(LongPressGesture(minimumDuration: 2.0).onEnded { _ in onHold() }, including: mask)
+    }
+}
+
+/// "− 4 +  → Jan 4": a monthly billing day, wrapping 31 ↔ 1, with the next date it lands on.
+private struct DueDayStepper: View {
+    @Binding var day: Int
+    let theme: PanelTheme
+    let now: Date
+
+    var body: some View {
+        HStack(spacing: 3) {
+            step("minus") { day = day <= 1 ? 31 : day - 1 }
+            Text("\(day)")
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(theme.fg)
+                .frame(minWidth: 16)
+            step("plus") { day = day >= 31 ? 1 : day + 1 }
+            Text("→ \(Format.day(Format.nextMonthlyDueDate(dayOfMonth: day, now: now)))")
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .foregroundStyle(theme.faint)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.leading, 2)
+        }
+    }
+
+    private func step(_ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(theme.muted)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(theme.chip))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Small capsule button used by the subscription editors.
+private struct EditorChip: View {
+    let title: String
+    var filled = false
+    var enabled = true
+    let theme: PanelTheme
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: filled ? .semibold : .medium))
+                .foregroundStyle(filled ? Color.white : theme.fg)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .background(Capsule().fill(filled ? theme.accent : theme.chip))
+                .opacity(enabled ? 1 : 0.4)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 }
 

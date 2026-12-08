@@ -91,8 +91,38 @@ enum CodexReader {
 
         switch ask("account/rateLimits/read") {
         case .failure(let problem): return .failed(.codex, problem)
-        case .success(let result): return report(result, plan: info?["planType"] as? String)
+        case .success(let result):
+            var built = report(result, plan: info?["planType"] as? String)
+            built.subscriptionExpiresAt = readSubscriptionExpiry(home: home, codexHome: codexHome)
+            built.subscriptionDateIsEstimate = false
+            return built
         }
+    }
+
+    /// The paid plan's end date from the sign-in Codex keeps in `auth.json`.
+    /// Decoded locally; nothing from the file is logged or sent anywhere.
+    static func readSubscriptionExpiry(home: String, codexHome: String?) -> Date? {
+        let path = (codexHome ?? (home + "/.codex")) + "/auth.json"
+        guard let data = FileManager.default.contents(atPath: path), data.count <= 1 << 20,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tokens = json["tokens"] as? [String: Any],
+              let idToken = tokens["id_token"] as? String else { return nil }
+        return parseSubscriptionExpiryFromJWT(idToken)
+    }
+
+    /// Reads `chatgpt_subscription_active_until` from an ID token's payload (signature not checked).
+    static func parseSubscriptionExpiryFromJWT(_ jwt: String) -> Date? {
+        let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        var base64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder > 0 { base64 += String(repeating: "=", count: 4 - remainder) }
+        guard let payload = Data(base64Encoded: base64),
+              let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+              let auth = json["https://api.openai.com/auth"] as? [String: Any] else { return nil }
+        return JSONValue.iso(auth["chatgpt_subscription_active_until"])
     }
 
     static func report(_ result: [String: Any], plan: String?, now: Date = Date()) -> ProviderReport {

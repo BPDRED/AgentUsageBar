@@ -67,6 +67,83 @@ enum AutoStart {
         }
     }
 
+    /// `--test-autostart` checks for the subscription expiry helpers. Pure: touches no saved settings.
+    static func runSubscriptionSelfTests(_ check: (String, Bool) -> Void) {
+        let calendar = Calendar.current
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        func label(inDays days: Int) -> (date: Date, result: (days: Int, text: String, isUrgent: Bool)) {
+            let date = calendar.date(byAdding: .day, value: days, to: now)!
+            return (date, Format.subscriptionExpiryLabel(until: date, now: now, calendar: calendar))
+        }
+
+        let ten = label(inDays: 10)
+        check("Subscription 10 days: not urgent", ten.result.days == 10 && !ten.result.isUrgent
+              && ten.result.text == "10 days · \(Format.day(ten.date))")
+        let seven = label(inDays: 7)
+        check("Subscription 7 days: not urgent", seven.result.days == 7 && !seven.result.isUrgent)
+        let six = label(inDays: 6)
+        check("Subscription 6 days: urgent", six.result.days == 6 && six.result.isUrgent)
+        let three = label(inDays: 3)
+        check("Subscription 3 days label", three.result.isUrgent && three.result.text == "3 days · \(Format.day(three.date))")
+        let one = label(inDays: 1)
+        check("Subscription 1 day label", one.result.isUrgent && one.result.text == "1 day · \(Format.day(one.date))")
+        let today = label(inDays: 0)
+        check("Subscription today label", today.result.days == 0 && today.result.isUrgent
+              && today.result.text == "Today · \(Format.day(today.date))")
+        let lateToday = calendar.date(bySettingHour: 23, minute: 30, second: 0, of: now)!
+        check("Subscription later today counts as today",
+              Format.subscriptionDaysRemaining(until: lateToday, now: now, calendar: calendar) == 0)
+        let expired = label(inDays: -2)
+        check("Subscription expired label", expired.result.days == -2 && expired.result.isUrgent
+              && expired.result.text == "Expired · \(Format.day(expired.date))")
+
+        // A synthetic ID token: header.payload.signature, payload base64url without padding.
+        let payload = #"{"sub":"test","https://api.openai.com/auth":{"chatgpt_plan_type":"plus","chatgpt_subscription_active_until":"2026-12-18T09:30:00Z"}}"#
+        let encoded = Data(payload.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let parsed = CodexReader.parseSubscriptionExpiryFromJWT("eyJhbGciOiJub25lIn0.\(encoded).sig")
+        check("Codex JWT subscription expiry is decoded", parsed == ISO8601DateFormatter().date(from: "2026-12-18T09:30:00Z"))
+        check("Codex JWT without the claim gives nil", CodexReader.parseSubscriptionExpiryFromJWT("a.eyJzdWIiOiJ4In0.b") == nil)
+        check("Codex malformed JWT gives nil", CodexReader.parseSubscriptionExpiryFromJWT("not-a-jwt") == nil)
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        func day(_ y: Int, _ m: Int, _ d: Int) -> Date { utc.date(from: DateComponents(year: y, month: m, day: d, hour: 12))! }
+        check("Claude renewal: Nov 6 start, Dec 8 → Jan 6",
+              ClaudeResets.nextMonthlyRenewal(from: day(2026, 11, 6), now: day(2026, 12, 8), calendar: utc) == day(2027, 1, 6))
+        check("Claude renewal on the anniversary day is today",
+              ClaudeResets.nextMonthlyRenewal(from: day(2026, 11, 8), now: day(2026, 12, 8), calendar: utc) == day(2026, 12, 8))
+        check("Claude renewal from the 31st does not drift",
+              ClaudeResets.nextMonthlyRenewal(from: day(2026, 1, 31), now: day(2026, 3, 2), calendar: utc) == day(2026, 3, 31))
+
+        // Recurring monthly due day: results are the start of the due day.
+        func due(_ dayOfMonth: Int, at now: Date) -> (date: Date, label: (days: Int, text: String, isUrgent: Bool)) {
+            let date = Format.nextMonthlyDueDate(dayOfMonth: dayOfMonth, now: now, calendar: utc)
+            return (date, Format.subscriptionExpiryLabel(until: date, now: now, calendar: utc))
+        }
+        func midnight(_ y: Int, _ m: Int, _ d: Int) -> Date { utc.startOfDay(for: day(y, m, d)) }
+        let dec8 = day(2026, 12, 8)
+        let due4 = due(4, at: dec8)
+        check("Due day 4 on Dec 8 → Jan 4, 27 days, not urgent",
+              due4.date == midnight(2027, 1, 4) && due4.label.days == 27 && !due4.label.isUrgent)
+        let due28 = due(28, at: dec8)
+        check("Due day 28 on Dec 8 → Dec 28, 20 days, not urgent",
+              due28.date == midnight(2026, 12, 28) && due28.label.days == 20 && !due28.label.isUrgent)
+        let due11 = due(11, at: dec8)
+        check("Due day 11 on Dec 8 → Dec 11, 3 days, urgent",
+              due11.date == midnight(2026, 12, 11) && due11.label.days == 3 && due11.label.isUrgent)
+        check("Due day 31 in February clamps to Feb 28",
+              due(31, at: day(2026, 2, 10)).date == midnight(2026, 2, 28))
+        check("Due day equal to today is today",
+              due(8, at: dec8).date == midnight(2026, 12, 8))
+        check("Due day 31 past Feb 28 rolls to Mar 31",
+              due(31, at: day(2026, 3, 1)).date == midnight(2026, 3, 31) && due(30, at: day(2026, 1, 31)).date == midnight(2026, 2, 28))
+        check("Due day out of range is clamped",
+              due(0, at: dec8).date == midnight(2027, 1, 1) && due(45, at: dec8).date == midnight(2026, 12, 31))
+    }
+
     /// An empty folder of our own, so no agent picks up a project's files or rules.
     static func workFolder() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

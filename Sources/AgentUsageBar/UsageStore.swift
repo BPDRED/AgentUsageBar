@@ -213,6 +213,118 @@ final class UsageStore: ObservableObject {
     @AppStorage("menuBarStyle") var menuBarStyle: MenuBarStyle = .perAgent { willSet { objectWillChange.send() } }
     @AppStorage("refreshCustomMinutes") var refreshCustomMinutes = 15 { willSet { objectWillChange.send() } }
 
+    // MARK: Subscription expiry
+
+    private static let showSubscriptionDatesKey = "showSubscriptionDates"
+    private static let manualSubscriptionExpiryKey = "subscriptionExpiry.v1"
+
+    /// Whether the All Usage cards show the plan's expiry line (on unless turned off).
+    @Published var showSubscriptionDates: Bool = UserDefaults.standard.object(forKey: "showSubscriptionDates") as? Bool ?? true {
+        didSet {
+            guard showSubscriptionDates != oldValue else { return }
+            UserDefaults.standard.set(showSubscriptionDates, forKey: Self.showSubscriptionDatesKey)
+        }
+    }
+
+    /// Dates the user set by hand in Settings, keyed by account id. They win over read dates.
+    @Published private(set) var manualSubscriptionExpiries: [String: Date] =
+        (UserDefaults.standard.dictionary(forKey: "subscriptionExpiry.v1") as? [String: Double] ?? [:])
+            .mapValues { Date(timeIntervalSince1970: $0) }
+
+    private nonisolated static let manualSubscriptionMonthlyDayKey = "subscriptionMonthlyDay.v1"
+
+    /// Recurring billing day (1...31) the user set, keyed by account id. Wins over a one-off date.
+    @Published private(set) var manualSubscriptionMonthlyDays: [String: Int] =
+        UsageStore.loadMonthlyDays()
+
+    private nonisolated static func loadMonthlyDays() -> [String: Int] {
+        let raw = UserDefaults.standard.dictionary(forKey: manualSubscriptionMonthlyDayKey) ?? [:]
+        return raw.compactMapValues { value in
+            JSONValue.int(value).flatMap { (1...31).contains($0) ? $0 : nil }
+        }
+    }
+
+    /// Whether the user set a billing day or date for this account, read straight from
+    /// saved settings so background readers can skip a network lookup it would override.
+    nonisolated static func hasManualSubscriptionSetting(accountId: String) -> Bool {
+        if loadMonthlyDays()[accountId] != nil { return true }
+        let exact = UserDefaults.standard.dictionary(forKey: "subscriptionExpiry.v1") ?? [:]
+        return exact[accountId] != nil
+    }
+
+    private var lastSubscriptionToggle: Date = .distantPast
+
+    func manualSubscriptionExpiry(for account: ConnectedAccount) -> Date? {
+        manualSubscriptionExpiries[account.id]
+    }
+
+    /// Sets a one-off date. Setting one replaces any monthly day, so only one rule applies.
+    func setManualSubscriptionExpiry(_ date: Date?, for account: ConnectedAccount) {
+        if date != nil { storeMonthlyDay(nil, for: account.id) }
+        var next = manualSubscriptionExpiries
+        next[account.id] = date
+        guard next != manualSubscriptionExpiries else { return }
+        manualSubscriptionExpiries = next
+        UserDefaults.standard.set(next.mapValues(\.timeIntervalSince1970), forKey: Self.manualSubscriptionExpiryKey)
+    }
+
+    func manualSubscriptionMonthlyDay(for account: ConnectedAccount) -> Int? {
+        manualSubscriptionMonthlyDays[account.id]
+    }
+
+    /// Sets a recurring monthly day (clamped to 1...31). Setting one replaces any one-off date.
+    func setManualSubscriptionMonthlyDay(_ day: Int?, for account: ConnectedAccount) {
+        let clamped = day.map { min(31, max(1, $0)) }
+        if clamped != nil { setManualSubscriptionExpiry(nil, for: account) }
+        storeMonthlyDay(clamped, for: account.id)
+    }
+
+    /// Removes both the monthly day and the one-off date, going back to the read date.
+    /// The default Claude account skips its profile request while a manual setting exists,
+    /// so if no read date is on hand, refresh to fetch it now (`refetch: false` when removing).
+    func clearManualSubscription(for account: ConnectedAccount, refetch: Bool = true) {
+        let hadManual = hasManualSubscription(for: account)
+        storeMonthlyDay(nil, for: account.id)
+        setManualSubscriptionExpiry(nil, for: account)
+        if refetch, hadManual, account.provider == .claude, account.isDefault,
+           report(for: account)?.subscriptionExpiresAt == nil {
+            refresh(force: true)
+        }
+    }
+
+    func hasManualSubscription(for account: ConnectedAccount) -> Bool {
+        manualSubscriptionMonthlyDays[account.id] != nil || manualSubscriptionExpiries[account.id] != nil
+    }
+
+    private func storeMonthlyDay(_ day: Int?, for accountId: String) {
+        var next = manualSubscriptionMonthlyDays
+        next[accountId] = day
+        guard next != manualSubscriptionMonthlyDays else { return }
+        manualSubscriptionMonthlyDays = next
+        UserDefaults.standard.set(next, forKey: Self.manualSubscriptionMonthlyDayKey)
+    }
+
+    /// Monthly day first, then a one-off date, then whatever the provider reported.
+    func effectiveSubscriptionExpiry(for account: ConnectedAccount, now: Date = Date()) -> (date: Date, isManual: Bool, isEstimate: Bool)? {
+        if let day = manualSubscriptionMonthlyDays[account.id] {
+            return (Format.nextMonthlyDueDate(dayOfMonth: day, now: now), true, false)
+        }
+        if let manual = manualSubscriptionExpiries[account.id] {
+            return (manual, true, false)
+        }
+        guard let rep = report(for: account), let auto = rep.subscriptionExpiresAt else { return nil }
+        return (auto, false, rep.subscriptionDateIsEstimate)
+    }
+
+    /// Shows or hides the expiry lines. A second call within half a second is ignored,
+    /// so one double-click caught by nested views toggles only once.
+    func toggleSubscriptionDates() {
+        let now = Date()
+        guard now.timeIntervalSince(lastSubscriptionToggle) > 0.5 else { return }
+        lastSubscriptionToggle = now
+        showSubscriptionDates.toggle()
+    }
+
     @AppStorage("autoStart.claude") var autoStartClaude = true { willSet { objectWillChange.send() } }
     @AppStorage("autoStart.codex") var autoStartCodex = true { willSet { objectWillChange.send() } }
     @AppStorage("autoStart.antigravity") var autoStartAntigravity = true { willSet { objectWillChange.send() } }
@@ -767,8 +879,10 @@ final class UsageStore: ObservableObject {
                     let report: ProviderReport
                     switch account.provider {
                     case .claude:
+                        let skipProfile = account.isDefault && hasManualSubscriptionSetting(accountId: account.id)
                         report = await runBlocking {
-                            ClaudeReader.read(configDir: account.sandboxDir, forceResets: forceResets, forceRescan: forceMetadata)
+                            ClaudeReader.read(configDir: account.sandboxDir, forceResets: forceResets,
+                                              forceRescan: forceMetadata, skipProfileFetch: skipProfile)
                         }
                     case .codex:
                         report = await runBlocking {
@@ -803,7 +917,9 @@ final class UsageStore: ObservableObject {
             for provider in providers {
                 group.addTask {
                     switch provider {
-                    case .claude: return await runBlocking { ClaudeReader.read() }
+                    case .claude:
+                        let skipProfile = hasManualSubscriptionSetting(accountId: "default.claude")
+                        return await runBlocking { ClaudeReader.read(skipProfileFetch: skipProfile) }
                     case .codex: return await runBlocking { CodexReader.read() }
                     case .antigravity: return await AntigravityReader.read()
                     }
@@ -1434,6 +1550,7 @@ final class UsageStore: ObservableObject {
         if disabledAuto.remove(account.id) != nil {
             disabledAutoStartAccountIds = disabledAuto
         }
+        clearManualSubscription(for: account, refetch: false)
         accountReports.removeValue(forKey: account.id)
         rebuildProviderReports()
         evaluateAutoStart()

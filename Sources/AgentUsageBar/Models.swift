@@ -97,6 +97,10 @@ struct ProviderReport: Identifiable, Sendable {
     var bankedResets: [BankedReset] = []
     var problem: String?
     var observedAt = Date()
+    /// When the paid plan runs out or renews, if the provider says so.
+    var subscriptionExpiresAt: Date? = nil
+    /// True when the date is projected (e.g. a monthly renewal) rather than reported.
+    var subscriptionDateIsEstimate: Bool = false
 
     static func failed(_ provider: Provider, _ problem: String) -> ProviderReport {
         ProviderReport(provider: provider, problem: problem)
@@ -164,6 +168,56 @@ struct ProviderReport: Identifiable, Sendable {
             return remaining > 0 && remaining < 5 * 86_400
         }
         return upcoming.count >= 2 ? upcoming : [soonest]
+    }
+}
+
+extension Format {
+    /// Whole calendar days from today to the expiry day (negative once it has passed).
+    static func subscriptionDaysRemaining(until expiresAt: Date, now: Date = Date(), calendar: Calendar = .current) -> Int {
+        calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: expiresAt)).day ?? 0
+    }
+
+    /// "3 days · Dec 11", "Today · Dec 11", "Expired · Dec 11". Urgent under a week.
+    static func subscriptionExpiryLabel(until expiresAt: Date, now: Date = Date(),
+                                        calendar: Calendar = .current) -> (days: Int, text: String, isUrgent: Bool) {
+        let days = subscriptionDaysRemaining(until: expiresAt, now: now, calendar: calendar)
+        let dateStr = day(expiresAt)
+        let text: String
+        if days < 0 {
+            text = "Expired · \(dateStr)"
+        } else if days == 0 {
+            text = "Today · \(dateStr)"
+        } else if days == 1 {
+            text = "1 day · \(dateStr)"
+        } else {
+            text = "\(days) days · \(dateStr)"
+        }
+        return (days, text, days < 7)
+    }
+
+    /// The next time a monthly bill falls on `dayOfMonth`, today included, at the start of that day.
+    /// Days past a month's end use its last day (31 → Feb 28/29, Apr 30).
+    static func nextMonthlyDueDate(dayOfMonth: Int, now: Date = Date(), calendar: Calendar = .current) -> Date {
+        let target = min(31, max(1, dayOfMonth))
+        let today = calendar.startOfDay(for: now)
+
+        func dueDay(inMonthOf monthStart: Date) -> Date? {
+            let parts = calendar.dateComponents([.year, .month], from: monthStart)
+            let length = calendar.range(of: .day, in: .month, for: monthStart)?.count ?? 28
+            return calendar.date(from: DateComponents(year: parts.year, month: parts.month, day: min(target, length)))
+                .map { calendar.startOfDay(for: $0) }
+        }
+
+        let parts = calendar.dateComponents([.year, .month], from: now)
+        guard let thisMonth = calendar.date(from: DateComponents(year: parts.year, month: parts.month, day: 1)) else {
+            return today
+        }
+        if let candidate = dueDay(inMonthOf: thisMonth), candidate >= today {
+            return candidate
+        }
+        guard let nextMonth = calendar.date(byAdding: .month, value: 1, to: thisMonth),
+              let candidate = dueDay(inMonthOf: nextMonth) else { return today }
+        return candidate
     }
 }
 

@@ -10,16 +10,28 @@ enum ClaudeReader {
         configDir: String? = nil,
         now: Date = Date(),
         forceResets: Bool = false,
-        forceRescan: Bool = false
+        forceRescan: Bool = false,
+        skipProfileFetch: Bool = false
     ) -> ProviderReport {
         var cliProblem: String?
 
         if let exe = executable(home: home, forceRescan: forceRescan) {
             switch askCLI(exe, home: home, configDir: configDir) {
             case .success(var report):
-                if configDir == nil,
-                   let resets = ClaudeResets.read(cliExecutable: exe, now: now, force: forceResets) {
-                    report.bankedResets = resets
+                if configDir == nil {
+                    // Both requests share one Keychain lookup, made only if either needs it.
+                    let tokens = ClaudeResets.TokenLookup()
+                    if let resets = ClaudeResets.read(cliExecutable: exe, now: now, force: forceResets, tokens: tokens) {
+                        report.bankedResets = resets
+                    }
+                    // A billing day or date set by the user wins anyway, so skip the profile request.
+                    let expiry = skipProfileFetch
+                        ? ClaudeResets.cachedSubscriptionExpiry(now: now)
+                        : ClaudeResets.subscriptionExpiry(cliExecutable: exe, now: now, force: forceResets, tokens: tokens)
+                    if let expiry {
+                        report.subscriptionExpiresAt = expiry.date
+                        report.subscriptionDateIsEstimate = expiry.isEstimate
+                    }
                 }
                 return report
             case .failure(let problem):
@@ -263,6 +275,11 @@ enum ClaudeReader {
                     ))
                 }
             }
+        }
+
+        if let expiry = ClaudeResets.cachedSubscriptionExpiry(now: now) {
+            report.subscriptionExpiresAt = expiry.date
+            report.subscriptionDateIsEstimate = expiry.isEstimate
         }
 
         let lastCheck = "The Claude app last checked \(Format.relative(latest.date, now: now))."

@@ -276,6 +276,10 @@ func dump() {
             for reset in report.bankedResets {
                 print("   banked reset: \(reset.title) · expires \(reset.expiresAt.map { Format.day($0) } ?? "?")\(reset.expiresSoon() ? "  [RED: under a week]" : "")")
             }
+            if let expires = report.subscriptionExpiresAt {
+                let label = Format.subscriptionExpiryLabel(until: expires).text
+                print("   subscription: \(label)\(report.subscriptionDateIsEstimate ? " (est.)" : "")")
+            }
             if let problem = report.problem { print("   problem: \(problem)") }
         }
         done.signal()
@@ -514,6 +518,8 @@ if CommandLine.arguments.contains("--test-autostart") {
 
         store.isPanelOpen = savedPanelOpen
         store.refreshMinutes = savedRefreshMinutes
+
+        AutoStart.runSubscriptionSelfTests(check)
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
