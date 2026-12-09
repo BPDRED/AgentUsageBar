@@ -291,6 +291,10 @@ func dump() {
                 let label = Format.subscriptionExpiryLabel(until: expires).text
                 print("   subscription: \(label)\(report.subscriptionDateIsEstimate ? " (est.)" : "")")
             }
+            if let blocker = report.autoStartProblem, blocker != report.problem { print("   auto-start: \(blocker)") }
+            if report.cliConnection == .signedOut, report.problem == nil, report.autoStartProblem == nil {
+                print("   connection: signed out")
+            }
             if let problem = report.problem { print("   problem: \(problem)") }
         }
         done.signal()
@@ -382,23 +386,208 @@ if let flag = CommandLine.arguments.firstIndex(of: "--start"), flag + 2 < Comman
 
 /// `--test-autostart`: feeds the scheduler fake readings and records what it would send. Sends nothing.
 if CommandLine.arguments.contains("--test-autostart") {
-    MainActor.assumeIsolated {
-        UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
-        let store = UsageStore(runsAutoStart: true)
-        store.testMode = true
-        let sent = SentLog()
-        store.sender = { provider, id in sent.add("\(provider.rawValue):\(id)"); return id == "claude.fh" ? .failure("no sign-in") : .success(()) }
-        func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
-        func report(_ p: Provider, _ id: String, used: Double, resets: Date?) -> ProviderReport {
-            ProviderReport(provider: p, windows: [UsageWindow(id: id, title: id, usedPercent: used, resetsAt: resets, isSession: true)])
+    // Runs against a throwaway settings domain, so live preferences and history stay untouched.
+    let suiteName = "AgentUsageBar.selftest.\(UUID().uuidString)"
+    let failures = MainActor.assumeIsolated {
+        guard let testDefaults = UserDefaults(suiteName: suiteName) else {
+            print("FAIL couldn't create isolated settings"); return 1
         }
-        // Wait for the real startup refresh to finish so it can't interfere, then reset.
-        let until = Date().addingTimeInterval(40)
-        while (store.isRefreshing || store.lastRefresh == nil), Date() < until { pump() }
+        let store = UsageStore(runsAutoStart: true, testDefaults: testDefaults)
+        let sent = SentLog()
+        store.sender = { provider, id in sent.add("\(provider.rawValue):\(id)"); return id == "claude.five_hour" ? .failure("no sign-in") : .success(()) }
+        func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
+        func report(_ p: Provider, _ id: String, used: Double, resets: Date?, observedAt: Date = Date()) -> ProviderReport {
+            ProviderReport(provider: p, windows: [UsageWindow(id: id, title: id, usedPercent: used, resetsAt: resets, isSession: true)],
+                           observedAt: observedAt)
+        }
         sent.clear(); store.resetAutoStartHistoryForTest()
         let t0 = Date()
         var failures = 0
         func check(_ name: String, _ ok: Bool) { print(ok ? "PASS" : "FAIL", name); if !ok { failures += 1 } }
+
+        check("Starting, schedule and failures have distinct card indicators",
+              AutoStartIndicator("Auto-start: starting 5-hour session…") == .starting
+              && AutoStartIndicator("Auto-start: next window at 16:17") == .time("16:17")
+              && AutoStartIndicator("Auto-start: started session at Wed 08:01") == .time("08:01")
+              && AutoStartIndicator("Auto-start: couldn't send the starting message at 10:00") == .error
+              && AutoStartIndicator(nil) == nil)
+        let authMessage = ClaudeReader.signedOut
+        let sh = URL(fileURLWithPath: "/bin/sh")
+        let tmp = FileManager.default.temporaryDirectory
+        for redirect in ["", ">&2"] {
+            let output = Shell.run(sh, ["-c", "read -r line && exit 2; echo 'Not logged in' \(redirect); exit 1"],
+                                   environment: [:], in: tmp, timeout: 5, includeStderr: true)
+            check("Signed-out diagnostic on \(redirect.isEmpty ? "stdout" : "stderr") with stdin at EOF",
+                  output.map { $0.status == 1 && AutoStart.claudeStartProblem($0.status, $0.stdout, $0.stderr) == authMessage } ?? false)
+        }
+        func resultProblem(_ status: Int32, _ text: String) -> String? {
+            AutoStart.claudeStartProblem(status, Data(text.utf8))
+        }
+        check("Structured authentication error on exit zero",
+              resultProblem(0, #"{"type":"result","is_error":true,"error":"authentication_error"}"#) == authMessage)
+        check("Confirmed send accepts diagnostics and requires successful exit",
+              resultProblem(0, "warning\n" + #"{"type":"result","is_error":false,"result":"OK"}"#) == nil
+              && resultProblem(1, #"{"type":"result","is_error":false}"#) != nil
+              && resultProblem(0, "") != nil)
+        check("\"duration_ms\":401 in a failed result is not a sign-out",
+              resultProblem(1, #"{"type":"result","is_error":true,"duration_ms":401,"result":"Overloaded"}"#) != authMessage
+              && !CLIDiagnostic.requiresSignIn(Data(#"{"duration_ms":401,"num_turns":401}"#.utf8)))
+        check("Structured 401 status and HTTP 401 text are sign-outs",
+              CLIDiagnostic.requiresSignIn(Data(#"{"status":401}"#.utf8))
+              && CLIDiagnostic.requiresSignIn(Data(#"{"error":{"message":"API Error: 401 invalid OAuth token"}}"#.utf8)))
+        check("Network errors and timeouts are not sign-outs",
+              !CLIDiagnostic.requiresSignIn(Data("Error: connect ECONNREFUSED 127.0.0.1:443\nRequest timed out".utf8))
+              && !CLIDiagnostic.requiresSignIn(["message": "stream disconnected before completion: error sending request"])
+              && !CLIDiagnostic.requiresSignIn(Data(#"{"status":"ERROR","error":"deadline exceeded"}"#.utf8)))
+
+        // Process output: stdout and stderr stay apart, and output is complete at exit.
+        let mixed = Shell.run(sh, ["-c", #"printf 'diag without newline' >&2; printf '{"type":"result","is_error":false,"result":"OK"}'; printf 'more' >&2"#],
+                              environment: [:], in: tmp, timeout: 5, includeStderr: true)
+        check("Stderr without a trailing newline never touches stdout JSON",
+              mixed.map { AutoStart.claudeStartProblem($0.status, $0.stdout, $0.stderr) == nil
+                  && String(decoding: $0.stderr, as: UTF8.self) == "diag without newlinemore" } ?? false)
+        let flood = Shell.run(sh, ["-c", #"/usr/bin/head -c 5000000 /dev/zero >&2; printf '{"type":"result","is_error":false,"result":"OK"}'"#],
+                              environment: [:], in: tmp, timeout: 15, includeStderr: true)
+        check("Over 4 MiB of stderr can't hide the stdout result",
+              flood.map { AutoStart.claudeStartProblem($0.status, $0.stdout, $0.stderr) == nil && $0.stderr.count == 4 << 20 } ?? false)
+        let started = Date()
+        check("A process past its deadline is stopped and reported as nil",
+              Shell.run(URL(fileURLWithPath: "/bin/sleep"), ["5"], environment: [:], in: tmp, timeout: 0.3) == nil
+              && Date().timeIntervalSince(started) < 3)
+        let lingering = Date()
+        let orphan = Shell.run(sh, ["-c", #"/bin/sleep 30 & printf '{"type":"result","is_error":false,"result":"OK"}'"#],
+                               environment: [:], in: tmp, timeout: 10, includeStderr: true)
+        check("A background child holding the pipe doesn't turn a finished send into a failure",
+              orphan.map { AutoStart.claudeStartProblem($0.status, $0.stdout, $0.stderr) == nil } ?? false
+              && Date().timeIntervalSince(lingering) < 5)
+        check("A missing executable is reported as nil",
+              Shell.run(tmp.appendingPathComponent("no-such-cli-\(UUID().uuidString)"), [], environment: [:], in: tmp, timeout: 2) == nil)
+        func agyData(_ text: String) -> Data { Data(text.utf8) }
+        check("Antigravity send needs SUCCESS and a non-empty reply",
+              AutoStart.antigravityConfirmed(0, agyData(#"{"status":"SUCCESS","response":"OK"}"#))
+              && !AutoStart.antigravityConfirmed(0, agyData(#"{"status":"SUCCESS","response":"  "}"#))
+              && !AutoStart.antigravityConfirmed(0, agyData(#"{"status":"SUCCESS"}"#))
+              && !AutoStart.antigravityConfirmed(1, agyData(#"{"status":"SUCCESS","response":"OK"}"#))
+              && !AutoStart.antigravityConfirmed(0, agyData(#"{"status":"TIMEOUT","response":"OK"}"#)))
+
+        let expired = ["utilization": 99, "resets_at": "2001-01-01T00:00:00Z"] as [String: Any]
+        let limits = ["rate_limits_available": true, "rate_limits": ["five_hour": expired, "seven_day": expired]] as [String: Any]
+        let renewed = try? ClaudeReader.liveReport(limits, now: t0).get()
+        check("Expired live session remains startable, expired weekly limit drops",
+              renewed?.windows.map(\.id) == ["claude.five_hour"] && renewed?.windows.first?.usedPercent == 0
+              && renewed?.windows.first?.resetsAt == nil && renewed?.cliConnection == .connected)
+        check("Priority labels a lone session as the session, never Weekly",
+              renewed?.priorityHeadline?.title == "Session" && renewed?.priorityHeadline?.window.id == "claude.five_hour")
+        do {
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: home) }
+            let file = ClaudeReader.historyURL(home: home.path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let sample = #"{"version":2,"samples":[{"t":\#(t0.timeIntervalSince1970 * 1000),"u":{"fh":0,"sd":19}}]}"#
+            try Data(sample.utf8).write(to: file)
+            let history = ClaudeReader.historyReport(home: home.path, now: t0, cliProblem: authMessage, connection: .signedOut)
+            check("History and live readings share the session ID", history.windows.first?.id == "claude.five_hour")
+            check("Claude signed out with app-history numbers is still disconnected",
+                  !history.windows.isEmpty && history.problem == nil && history.cliConnection == .signedOut)
+            check("Priority keeps Weekly when the weekly window exists", history.priorityHeadline?.title == "Weekly")
+            store.evaluateForTest([history], now: t0, force: true); pump()
+            check("History-only free session shows the sign-in warning without sending",
+                  sent.items.isEmpty && store.autoStartStatus[.claude] == "Auto-start: \(authMessage)")
+        } catch {
+            check("Read temporary app-history fixture: \(error.localizedDescription)", false)
+        }
+
+        // Disconnected detection for each CLI.
+        check("Claude auth status: loggedIn false is signed out, true is connected, junk is unknown",
+              ClaudeReader.authConnection(Data("{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\",\n  \"apiProvider\": \"firstParty\",\n  \"loginExpiresAt\": null\n}\n".utf8)) == .signedOut
+              && ClaudeReader.authConnection(Data(#"{"loggedIn":true}"#.utf8)) == .connected
+              && ClaudeReader.authConnection(Data("fetch failed".utf8)) == nil)
+        check("Codex: no account with OpenAI auth required is signed out",
+              CodexReader.accountConnection(CLIDiagnostic.object(Data(#"{"account":null,"userId":null,"requiresOpenaiAuth":true,"workspaceRouting":null}"#.utf8)) ?? [:]) == .signedOut
+              && CodexReader.accountConnection(["account": ["type": "chatgpt"]]) == .connected
+              && CodexReader.accountConnection([:]) == .unknown)
+        check("Codex: login errors are sign-outs, network errors are not",
+              CLIDiagnostic.requiresSignIn(["code": -32600, "message": "codex account authentication required to read rate limits"])
+              && !CLIDiagnostic.requiresSignIn(["message": "error sending request for url (https://chatgpt.com/backend-api/wham/usage)"]))
+        func agyUsage(_ status: Int32, _ out: String, _ err: String = "") -> ProviderReport {
+            AntigravityReader.usageReport(Shell.Output(status: status, stdout: Data(out.utf8), stderr: Data(err.utf8)))
+        }
+        let agyOK = agyUsage(0, #"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}"#)
+        check("Antigravity: live usage is connected", agyOK.cliConnection == .connected && agyOK.problem == nil)
+        check("Antigravity: sign-in errors on stdout or stderr are signed out",
+              agyUsage(1, "", "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n").cliConnection == .signedOut
+              && agyUsage(0, #"{"status":"ERROR","error":{"message":"unauthenticated"}}"#).cliConnection == .signedOut)
+        check("Antigravity: network failure is not signed out",
+              agyUsage(1, "", "Error: dial tcp: lookup cloudcode-pa.googleapis.com: no such host").cliConnection == .unknown)
+
+        // Reconnect: the exact Terminal command, quoted for the shell and then for AppleScript.
+        let home = "/Users/jo"
+        let claudeExe = URL(fileURLWithPath: "/Users/jo/.local/bin/claude")
+        check("Reconnect command: default Claude account",
+              CLIReconnect.command(provider: .claude, sandboxDir: nil, executable: claudeExe, home: home)
+              == "export PATH='/Users/jo/.local/bin':'/opt/homebrew/bin':'/usr/local/bin':\"$PATH\"; '/Users/jo/.local/bin/claude' auth login")
+        let odd = "/Users/jo/My \"Work\" Folder/it's\\here"
+        let quotedOdd = #"'/Users/jo/My "Work" Folder/it'\''s\here'"#
+        check("Reconnect command: sandboxed Claude with spaces, quotes, apostrophe, backslash",
+              CLIReconnect.command(provider: .claude, sandboxDir: odd, executable: claudeExe, home: home)
+              == "export PATH='/Users/jo/.local/bin':'/opt/homebrew/bin':'/usr/local/bin':\"$PATH\"; CLAUDE_CONFIG_DIR=\(quotedOdd) '/Users/jo/.local/bin/claude' auth login")
+        check("Reconnect command: Codex default and sandboxed",
+              CLIReconnect.command(provider: .codex, sandboxDir: nil, executable: URL(fileURLWithPath: "/usr/local/bin/codex"), home: home)
+              == "export PATH='/usr/local/bin':'/opt/homebrew/bin':'/Users/jo/.local/bin':\"$PATH\"; '/usr/local/bin/codex' login"
+              && CLIReconnect.command(provider: .codex, sandboxDir: odd, executable: nil, home: home)
+              == "export PATH='/opt/homebrew/bin':'/Users/jo/.local/bin':'/usr/local/bin':\"$PATH\"; CODEX_HOME=\(quotedOdd) codex login")
+        check("Reconnect command: Antigravity default and sandboxed HOME",
+              CLIReconnect.command(provider: .antigravity, sandboxDir: nil, executable: nil, home: home)
+              == "export PATH='/opt/homebrew/bin':'/Users/jo/.local/bin':'/usr/local/bin':\"$PATH\"; agy"
+              && CLIReconnect.command(provider: .antigravity, sandboxDir: "/Users/jo/.config/agent-usage-bar/agy-work",
+                                      executable: URL(fileURLWithPath: "/Users/jo/.local/bin/agy"), home: home)
+              == "export PATH='/Users/jo/.local/bin':'/opt/homebrew/bin':'/usr/local/bin':\"$PATH\"; HOME='/Users/jo/.config/agent-usage-bar/agy-work' '/Users/jo/.local/bin/agy'")
+        let script = CLIReconnect.terminalScript(#"CODEX_HOME='/a "b"\c' codex login"#)
+        check("Terminal script activates and runs the command with AppleScript escaping",
+              script == ["tell application \"Terminal\"", "activate",
+                         #"do script "CODEX_HOME='/a \"b\"\\c' codex login""#, "end tell"])
+        do {
+            // The POSIX quoting round-trips through a real shell, byte for byte.
+            let echoed = Shell.run(sh, ["-c", "printf %s \(CLIReconnect.shellQuote(odd))"], environment: [:], in: tmp, timeout: 5)
+            check("Shell quoting round-trips a hostile path", echoed.map { String(decoding: $0.stdout, as: UTF8.self) == odd } ?? false)
+        }
+        var launched: [String] = []
+        store.terminalLauncher = { launched.append($0) }
+        let sandboxCodex = ConnectedAccount(id: "sandbox.codex.work", provider: .codex, label: "Work", sandboxDir: odd)
+        store.reconnectAccount(sandboxCodex)
+        check("Reconnect launches one Terminal command for the account",
+              launched == ["export PATH='/opt/homebrew/bin':'\(NSHomeDirectory())/.local/bin':'/usr/local/bin':\"$PATH\"; CODEX_HOME=\(quotedOdd) codex login"])
+        store.terminalLauncher = { _ in }
+
+        // Part 1 regressions: weekly limit used up, stale cached readings.
+        sent.clear(); store.resetAutoStartHistoryForTest()
+        let weekEnd = t0.addingTimeInterval(2 * 86_400)
+        var claudeWeekOut = report(.claude, "claude.five_hour", used: 0, resets: nil)
+        claudeWeekOut.windows.append(UsageWindow(id: "claude.seven_day", title: "Weekly", usedPercent: 100, resetsAt: weekEnd))
+        store.evaluateForTest([claudeWeekOut], now: t0); pump()
+        check("Claude weekly at 100% blocks the 5-hour auto-start (no paid extra usage)",
+              sent.items.isEmpty && store.autoStartStatus[.claude]?.contains("weekly limit used up") == true
+              && store.nextCheckDate.map { abs($0.timeIntervalSince(weekEnd) - 15) < 1 } ?? false)
+        var codexWeekOut = report(.codex, "codex.primary", used: 0, resets: nil)
+        codexWeekOut.windows.append(UsageWindow(id: "codex.secondary", title: "Weekly", usedPercent: 100, resetsAt: weekEnd))
+        store.evaluateForTest([codexWeekOut], now: t0); pump()
+        check("Codex weekly at 100% blocks its session start", sent.items.isEmpty)
+        var agThirdPartyOut = report(.antigravity, "ag.gemini-5h", used: 0, resets: nil)
+        agThirdPartyOut.windows[0] = UsageWindow(id: "ag.gemini-5h", title: "Gemini · 5-hour", usedPercent: 0, resetsAt: nil, isSession: true)
+        agThirdPartyOut.windows.append(UsageWindow(id: "ag.3p-weekly", title: "Claude & GPT · Weekly", usedPercent: 100, resetsAt: weekEnd))
+        agThirdPartyOut.windows.append(UsageWindow(id: "ag.3p-5h", title: "Claude & GPT · 5-hour", usedPercent: 0, resetsAt: nil, isSession: true))
+        store.evaluateForTest([agThirdPartyOut], now: t0); pump()
+        check("Antigravity: a used-up Claude & GPT weekly blocks only its own group",
+              sent.items == ["antigravity:ag.gemini-5h"])
+        var weekReset = claudeWeekOut
+        weekReset.windows[1] = UsageWindow(id: "claude.seven_day", title: "Weekly", usedPercent: 100, resetsAt: t0.addingTimeInterval(-60))
+        check("A weekly limit whose reset has passed no longer blocks",
+              weekReset.exhaustedWeeklyReset(for: weekReset.windows[0], now: t0) == nil)
+        sent.clear(); store.resetAutoStartHistoryForTest()
+        store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: t0.addingTimeInterval(-600),
+                                      observedAt: t0.addingTimeInterval(-3600))], now: t0); pump()
+        check("A cached reading whose reset passed after it was read can't trigger a send", sent.items.isEmpty)
+        sent.clear(); store.resetAutoStartHistoryForTest()
 
         store.evaluateForTest([report(.codex, "codex.primary", used: 0, resets: nil)], now: t0); pump()
         check("free window is started", sent.items == ["codex:codex.primary"])
@@ -411,7 +600,8 @@ if CommandLine.arguments.contains("--test-autostart") {
         check("running window is left alone", sent.items.count == 1)
         check("next check is 15 s after the reset", store.nextCheckDate.map { abs($0.timeIntervalSince(running) - 15) < 1 } ?? false)
 
-        store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: running)], now: t0.addingTimeInterval(5 * 3600 + 30)); pump()
+        store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: running, observedAt: t0.addingTimeInterval(5 * 3600 + 30))],
+                              now: t0.addingTimeInterval(5 * 3600 + 30)); pump()
         check("window whose reset has passed is started again", sent.items.count == 2)
 
         var ag = report(.antigravity, "ag.3p-5h", used: 0, resets: nil)
@@ -420,9 +610,9 @@ if CommandLine.arguments.contains("--test-autostart") {
         store.evaluateForTest([ag], now: t0); pump()
         check("Antigravity: only the free group is started", sent.items.filter { $0.hasPrefix("antigravity") } == ["antigravity:ag.3p-5h"])
 
-        store.evaluateForTest([report(.claude, "claude.fh", used: 0, resets: nil)], now: t0); pump()
+        store.evaluateForTest([report(.claude, "claude.five_hour", used: 0, resets: nil)], now: t0); pump()
         let afterFail = sent.items.count
-        store.evaluateForTest([report(.claude, "claude.fh", used: 0, resets: nil)], now: t0.addingTimeInterval(60)); pump()
+        store.evaluateForTest([report(.claude, "claude.five_hour", used: 0, resets: nil)], now: t0.addingTimeInterval(60)); pump()
         check("a failure is not retried for 30 minutes", sent.items.count == afterFail)
 
         store.setAutoStart(.codex, false)
@@ -467,10 +657,7 @@ if CommandLine.arguments.contains("--test-autostart") {
         check("Lockout clears when a fresh reading shows no running window",
               !store.effectiveSessionDepletion(for: "test.codex.free", session: codexFree.windows.first, now: t0.addingTimeInterval(600)).isDepleted)
 
-        // Manual Refresh (force) and the auto-start line. Let any background check finish first,
-        // so its own evaluation can't send in the middle of these checks.
-        let settle = Date().addingTimeInterval(40)
-        while store.isRefreshing, Date() < settle { pump() }
+        // Manual Refresh and the auto-start line.
         store.resetAutoStartHistoryForTest(); sent.clear()
         let realNow = Date()
         let codexFreeNow = report(.codex, "codex.primary", used: 0, resets: nil)
@@ -482,16 +669,20 @@ if CommandLine.arguments.contains("--test-autostart") {
             store.autoStartCodex = true
             store.disabledAutoStartAccountIdsForTest = savedDisabled.subtracting([defaultCodex.id])
             store.evaluateAutoStart(now: Date()); pump()
+            check("A reading not confirmed by this check can't trigger a send", sent.items.isEmpty)
+            store.evaluateAutoStart(now: Date(), freshAccountIDs: [defaultCodex.id]); pump()
             check("Default account's free reading is started", sent.items == ["codex:codex.primary"])
 
             store.resetAutoStartHistoryForTest(); sent.clear()
-            store.setLastStartForTest("codex.primary", at: Date().addingTimeInterval(-600))
             store.setReadFailedForTest(defaultCodex.id, true)
-            store.evaluateAutoStart(now: Date(), force: true); pump()
+            store.evaluateAutoStart(now: Date(), freshAccountIDs: [defaultCodex.id]); pump()
+            check("Kept free reading after a failed refresh cannot trigger a first send", sent.items.isEmpty)
+            store.setLastStartForTest("codex.primary", at: Date().addingTimeInterval(-600))
+            store.evaluateAutoStart(now: Date(), force: true, freshAccountIDs: [defaultCodex.id]); pump()
             check("Manual Refresh doesn't resend on a reading kept from before a failed read", sent.items.isEmpty)
             store.resetAutoStartHistoryForTest(); sent.clear()
             store.setLastFailureForTest("codex.primary", at: Date())
-            store.evaluateAutoStart(now: Date(), force: true); pump()
+            store.evaluateAutoStart(now: Date(), force: true, freshAccountIDs: [defaultCodex.id]); pump()
             check("Manual Refresh keeps the failure backoff when the read failed",
                   sent.items.isEmpty && store.hasLastFailureForTest("codex.primary"))
             store.setReadFailedForTest(defaultCodex.id, false)
@@ -542,12 +733,12 @@ if CommandLine.arguments.contains("--test-autostart") {
         store.setAutoStartStatusForTest(.codex, "Auto-start: started 5-hour session at 09:00")
         store.evaluateForTest([report(.codex, "codex.primary", used: 40, resets: runningReset)], now: realNow); pump()
         check("Stale started line becomes the next window time",
-              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.clock(runningReset))")
+              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.shortClock(runningReset))")
         store.setAutoStart(.codex, false)
         check("Turning auto-start off clears the line", store.autoStartStatus[.codex] == nil)
         store.setAutoStart(.codex, true)
         check("Turning auto-start back on shows the next window",
-              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.clock(runningReset))")
+              store.autoStartStatus[.codex] == "Auto-start: next window at \(Format.shortClock(runningReset))")
         store.evaluateForTest([], now: realNow); pump()
         check("Agent without a reading has no stale line", store.autoStartStatus[.codex] == nil)
         store.resetAutoStartHistoryForTest(); sent.clear()
@@ -668,9 +859,14 @@ if CommandLine.arguments.contains("--test-autostart") {
         AutoStart.runSubscriptionSelfTests(store: store, check)
 
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
-        UserDefaults.standard.removeObject(forKey: "autoStart.lastStarts")
+        return failures
     }
-    exit(0)
+    UserDefaults.standard.removePersistentDomain(forName: suiteName)
+    CFPreferencesAppSynchronize(suiteName as CFString)
+    let suiteFile = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+        .appending(path: "Preferences/\(suiteName).plist")
+    if let suiteFile { try? FileManager.default.removeItem(at: suiteFile) }
+    exit(failures == 0 ? 0 : 1)
 }
 
 final class SentLog: @unchecked Sendable {

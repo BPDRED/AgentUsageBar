@@ -13,9 +13,11 @@ enum ClaudeReader {
         forceRescan: Bool = false,
         skipProfileFetch: Bool = false
     ) -> ProviderReport {
-        var cliProblem: String?
+        var cliProblem = missingCLI
+        var connection = CLIConnection.missing
 
         if let exe = executable(home: home, forceRescan: forceRescan) {
+            connection = .unknown
             switch askCLI(exe, home: home, configDir: configDir) {
             case .success(var report):
                 if configDir == nil {
@@ -36,22 +38,38 @@ enum ClaudeReader {
                 return report
             case .failure(let problem):
                 cliProblem = problem
+                if problem != signedOut,
+                   let output = Shell.run(exe, ["auth", "status"], environment: environment(for: exe, home: home, configDir: configDir),
+                                             in: URL(fileURLWithPath: home), timeout: 5),
+                   let status = authConnection(output.stdout) {
+                    connection = status
+                }
+                if cliProblem == signedOut { connection = .signedOut }
+                if connection == .signedOut { cliProblem = signedOut }
             }
         }
 
         if configDir != nil {
-            return .failed(.claude, cliProblem ?? "Sign in to this Claude CLI account.")
+            return ProviderReport(provider: .claude, problem: cliProblem, autoStartProblem: cliProblem, cliConnection: connection)
         }
 
+        return historyReport(home: home, now: now, cliProblem: cliProblem, connection: connection)
+    }
+
+    static func historyReport(home: String, now: Date, cliProblem: String, connection: CLIConnection) -> ProviderReport {
         var report = fromAppHistory(home: home, now: now)
-        let cachedResets = ClaudeResets.cached(now: now)
-        if !cachedResets.isEmpty {
-            report.bankedResets = cachedResets
-        }
-        if let cliProblem, report.windows.isEmpty {
-            report.problem = [cliProblem, report.problem].compactMap { $0 }.joined(separator: " ")
-        }
+        if home == NSHomeDirectory() { report.bankedResets = ClaudeResets.cached(now: now) }
+        report.autoStartProblem = cliProblem
+        report.cliConnection = connection
         return report
+    }
+
+    static let missingCLI = "Install the Claude Code CLI to start a session."
+    static let signedOut = "Claude Code is signed out — run claude auth login"
+
+    static func authConnection(_ data: Data) -> CLIConnection? {
+        guard let loggedIn = CLIDiagnostic.object(data)?["loggedIn"] as? Bool else { return nil }
+        return loggedIn ? .connected : .signedOut
     }
 
     static func executable(home: String, forceRescan: Bool = false) -> URL? {
@@ -114,8 +132,8 @@ enum ClaudeReader {
                     if error.contains("supported") || error.contains("unknown") {
                         return .failure("Update Claude Code to read limits.")
                     }
-                    if error.contains("auth") || error.contains("login") {
-                        return .failure("Claude Code is signed out.")
+                    if CLIDiagnostic.requiresSignIn(response) {
+                        return .failure(signedOut)
                     }
                     return .failure("Claude Code couldn't read usage.")
                 }
@@ -131,64 +149,70 @@ enum ClaudeReader {
         case .failure(let problem):
             return .failure(problem)
         case .success(let result):
-            guard result["rate_limits_available"] as? Bool == true,
-                  let limits = result["rate_limits"] as? [String: Any] else {
-                return .failure("Claude Code CLI isn't signed in to a Claude plan (run `claude` then /login).")
-            }
-
-            var report = ProviderReport(
-                provider: .claude,
-                plan: (result["subscription_type"] as? String)?.capitalized,
-                source: "Claude Code (live)"
-            )
-            let now = Date()
-            let standardKeys: [(String, String, Bool)] = [
-                ("five_hour", "5-hour session", true),
-                ("seven_day", "Weekly", false),
-                ("seven_day_opus", "Weekly · Opus", false),
-                ("seven_day_sonnet", "Weekly · Sonnet", false)
-            ]
-            for (key, title, isSession) in standardKeys {
-                guard let window = limits[key] as? [String: Any],
-                      let used = JSONValue.double(window["utilization"]) else { continue }
-                let resets = JSONValue.iso(window["resets_at"])
-                if let resets, resets <= now { continue }
-                report.windows.append(UsageWindow(
-                    id: "claude.\(key)",
-                    title: title,
-                    usedPercent: min(100, max(0, used)),
-                    resetsAt: resets,
-                    isSession: isSession
-                ))
-            }
-
-            for entry in limits["model_scoped"] as? [[String: Any]] ?? [] {
-                guard let name = entry["display_name"] as? String,
-                      let used = JSONValue.double(entry["utilization"]) else { continue }
-                let resets = JSONValue.iso(entry["resets_at"])
-                if let resets, resets <= now { continue }
-                if report.windows.contains(where: { $0.title == "Weekly · \(name)" }) { continue }
-                report.windows.append(UsageWindow(
-                    id: "claude.scoped.\(name)",
-                    title: "Weekly · \(name)",
-                    usedPercent: min(100, max(0, used)),
-                    resetsAt: resets
-                ))
-            }
-
-            if let extra = limits["extra_usage"] as? [String: Any],
-               extra["is_enabled"] as? Bool == true,
-               let used = JSONValue.double(extra["used_credits"]),
-               let cap = JSONValue.double(extra["monthly_limit"]),
-               cap > 0 {
-                report.notes.append("Extra usage this month: \(Int((used / cap * 100).rounded()))% of your cap")
-            }
-
-            if report.windows.isEmpty {
-                return .failure("Claude Code reported no limits.")
-            }
-            return .success(report)
+            return liveReport(result, now: Date())
         }
+    }
+
+    static func liveReport(_ result: [String: Any], now: Date) -> Result<ProviderReport, String> {
+        guard result["rate_limits_available"] as? Bool == true,
+              let limits = result["rate_limits"] as? [String: Any] else {
+            return .failure("Claude Code has no plan limits available. Check your account with claude /login.")
+        }
+
+        var report = ProviderReport(
+            provider: .claude,
+            plan: (result["subscription_type"] as? String)?.capitalized,
+            source: "Claude Code (live)",
+            cliConnection: .connected,
+            observedAt: now
+        )
+        let standardKeys: [(String, String, Bool)] = [
+            ("five_hour", "5-hour session", true),
+            ("seven_day", "Weekly", false),
+            ("seven_day_opus", "Weekly · Opus", false),
+            ("seven_day_sonnet", "Weekly · Sonnet", false)
+        ]
+        for (key, title, isSession) in standardKeys {
+            guard let window = limits[key] as? [String: Any],
+                  let used = JSONValue.double(window["utilization"]) else { continue }
+            let resets = JSONValue.iso(window["resets_at"])
+            let expired = resets.map { $0 <= now } ?? false
+            if expired && !isSession { continue }
+            report.windows.append(UsageWindow(
+                id: "claude.\(key)",
+                title: title,
+                usedPercent: expired ? 0 : min(100, max(0, used)),
+                resetsAt: expired ? nil : resets,
+                isSession: isSession
+            ))
+        }
+
+        for entry in limits["model_scoped"] as? [[String: Any]] ?? [] {
+            guard let name = entry["display_name"] as? String,
+                  let used = JSONValue.double(entry["utilization"]) else { continue }
+            let resets = JSONValue.iso(entry["resets_at"])
+            if let resets, resets <= now { continue }
+            if report.windows.contains(where: { $0.title == "Weekly · \(name)" }) { continue }
+            report.windows.append(UsageWindow(
+                id: "claude.scoped.\(name)",
+                title: "Weekly · \(name)",
+                usedPercent: min(100, max(0, used)),
+                resetsAt: resets
+            ))
+        }
+
+        if let extra = limits["extra_usage"] as? [String: Any],
+           extra["is_enabled"] as? Bool == true,
+           let used = JSONValue.double(extra["used_credits"]),
+           let cap = JSONValue.double(extra["monthly_limit"]),
+           cap > 0 {
+            report.notes.append("Extra usage this month: \(Int((used / cap * 100).rounded()))% of your cap")
+        }
+
+        if report.windows.isEmpty {
+            return .failure("Claude Code reported no limits.")
+        }
+        return .success(report)
     }
 
     struct Sample {
@@ -255,7 +279,7 @@ enum ClaudeReader {
                     let reset = used > 0 ? sessionStart(history, length: length).map { $0.addingTimeInterval(length) } : nil
                     if let reset, reset <= now { continue }
                     report.windows.append(UsageWindow(
-                        id: "claude.fh",
+                        id: "claude.five_hour",
                         title: window.title,
                         usedPercent: used,
                         resetsAt: reset,

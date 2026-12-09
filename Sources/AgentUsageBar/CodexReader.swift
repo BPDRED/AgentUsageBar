@@ -3,6 +3,7 @@
 import Foundation
 
 enum CodexReader {
+    static let signedOut = "Codex is signed out. Run codex login."
     static let timeout: TimeInterval = 20
 
     static func executable(home: String, forceRescan: Bool = false) -> URL? {
@@ -35,7 +36,7 @@ enum CodexReader {
 
     static func read(home: String = NSHomeDirectory(), codexHome: String? = nil, forceRescan: Bool = false) -> ProviderReport {
         guard let exe = executable(home: home, forceRescan: forceRescan) else {
-            return .failed(.codex, "Codex not found. Install the Codex CLI or the ChatGPT/Codex app.")
+            return ProviderReport(provider: .codex, problem: "Codex not found. Install the Codex CLI or the ChatGPT/Codex app.", cliConnection: .missing)
         }
         guard let channel = LineChannel(
             executable: exe,
@@ -64,8 +65,8 @@ enum CodexReader {
                 if JSONValue.int(error?["code"]) == -32601 || text.contains("unknown variant") || text.contains("method not found") {
                     return .failure("This Codex is too old to report limits. Update Codex.")
                 }
-                if text.contains("auth") || text.contains("not logged in") {
-                    return .failure("Sign in to Codex with ChatGPT (run `codex login`).")
+                if let error, CLIDiagnostic.requiresSignIn(error) {
+                    return .failure(signedOut)
                 }
                 return .failure("Codex refused: \(error?["message"] as? String ?? "unknown error")")
             }
@@ -74,29 +75,41 @@ enum CodexReader {
 
         let client: [String: Any] = ["name": "agent-usage-bar", "title": "Agent Usage Bar", "version": "1.0"]
         if case .failure(let problem) = ask("initialize", ["clientInfo": client, "capabilities": NSNull()]) {
-            return .failed(.codex, problem)
+            return failure(problem)
         }
         _ = channel.send(["method": "initialized"])
 
         let account: [String: Any]
         switch ask("account/read", ["refreshToken": false]) {
-        case .failure(let problem): return .failed(.codex, problem)
+        case .failure(let problem): return failure(problem)
         case .success(let value): account = value
         }
 
         let info = account["account"] as? [String: Any]
+        let connection = accountConnection(account)
         guard info?["type"] as? String == "chatgpt" else {
-            return .failed(.codex, "Codex is signed out or uses an API key (no plan limits). Run `codex login` with ChatGPT.")
+            if connection == .signedOut { return failure(signedOut) }
+            return ProviderReport(provider: .codex, problem: "Codex plan limits require a ChatGPT account.", cliConnection: connection)
         }
 
         switch ask("account/rateLimits/read") {
-        case .failure(let problem): return .failed(.codex, problem)
+        case .failure(let problem): return failure(problem)
         case .success(let result):
             var built = report(result, plan: info?["planType"] as? String)
             built.subscriptionExpiresAt = readSubscriptionExpiry(home: home, codexHome: codexHome)
             built.subscriptionDateIsEstimate = false
             return built
         }
+    }
+
+    static func accountConnection(_ account: [String: Any]) -> CLIConnection {
+        if account["account"] is [String: Any] { return .connected }
+        if account["account"] is NSNull, account["requiresOpenaiAuth"] as? Bool != false { return .signedOut }
+        return .unknown
+    }
+
+    private static func failure(_ problem: String) -> ProviderReport {
+        ProviderReport(provider: .codex, problem: problem, cliConnection: problem == signedOut ? .signedOut : .unknown)
     }
 
     /// The paid plan's end date from the sign-in Codex keeps in `auth.json`.
@@ -129,7 +142,9 @@ enum CodexReader {
         var report = ProviderReport(
             provider: .codex,
             plan: plan.map { $0.prefix(1).uppercased() + $0.dropFirst() },
-            source: "Codex app-server (live)"
+            source: "Codex app-server (live)",
+            cliConnection: .connected,
+            observedAt: now
         )
         let snapshot = ((result["rateLimitsByLimitId"] as? [String: Any])?["codex"] as? [String: Any])
             ?? (result["rateLimits"] as? [String: Any])

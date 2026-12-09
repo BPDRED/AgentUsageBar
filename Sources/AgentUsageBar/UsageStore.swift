@@ -229,7 +229,7 @@ final class UsageStore: ObservableObject {
     @Published var showSubscriptionDates: Bool = UserDefaults.standard.object(forKey: "showSubscriptionDates") as? Bool ?? true {
         didSet {
             guard showSubscriptionDates != oldValue else { return }
-            UserDefaults.standard.set(showSubscriptionDates, forKey: Self.showSubscriptionDatesKey)
+            defaults.set(showSubscriptionDates, forKey: Self.showSubscriptionDatesKey)
             if showSubscriptionDates, !preserveHiddenSubscriptionsOnMasterEnable, !hiddenSubscriptionAccountIds.isEmpty {
                 hiddenSubscriptionAccountIds = []
                 saveHiddenSubscriptionAccountIds()
@@ -245,7 +245,7 @@ final class UsageStore: ObservableObject {
     private var preserveHiddenSubscriptionsOnMasterEnable = false
 
     private func saveHiddenSubscriptionAccountIds() {
-        UserDefaults.standard.set(Array(hiddenSubscriptionAccountIds), forKey: Self.hiddenSubscriptionAccountIdsKey)
+        defaults.set(Array(hiddenSubscriptionAccountIds), forKey: Self.hiddenSubscriptionAccountIdsKey)
     }
 
     /// Dates the user set by hand in Settings, keyed by account id. They win over read dates.
@@ -287,7 +287,7 @@ final class UsageStore: ObservableObject {
         next[account.id] = date
         guard next != manualSubscriptionExpiries else { return }
         manualSubscriptionExpiries = next
-        UserDefaults.standard.set(next.mapValues(\.timeIntervalSince1970), forKey: Self.manualSubscriptionExpiryKey)
+        defaults.set(next.mapValues(\.timeIntervalSince1970), forKey: Self.manualSubscriptionExpiryKey)
     }
 
     func manualSubscriptionMonthlyDay(for account: ConnectedAccount) -> Int? {
@@ -323,7 +323,7 @@ final class UsageStore: ObservableObject {
         next[accountId] = day
         guard next != manualSubscriptionMonthlyDays else { return }
         manualSubscriptionMonthlyDays = next
-        UserDefaults.standard.set(next, forKey: Self.manualSubscriptionMonthlyDayKey)
+        defaults.set(next, forKey: Self.manualSubscriptionMonthlyDayKey)
     }
 
     /// Monthly day first, then a one-off date, then whatever the provider reported.
@@ -378,7 +378,7 @@ final class UsageStore: ObservableObject {
         set {
             guard newValue != cachedLastStarts else { return }
             cachedLastStarts = newValue
-            UserDefaults.standard.set(newValue.mapValues(\.timeIntervalSince1970), forKey: "autoStart.lastStarts")
+            defaults.set(newValue.mapValues(\.timeIntervalSince1970), forKey: "autoStart.lastStarts")
         }
     }
     /// Per-account 5-hour depleted lockout timestamp: once an account hits 0% left,
@@ -575,21 +575,62 @@ final class UsageStore: ObservableObject {
         if refreshNow { refreshIfStale() }
     }
 
-    init(runsAutoStart: Bool = true) {
+    let defaults: UserDefaults
+
+    init(runsAutoStart: Bool = true, testDefaults: UserDefaults? = nil) {
+        let testMode = testDefaults != nil
+        let defaults = testDefaults ?? .standard
+        self.defaults = defaults
+        self.testMode = testMode
         self.runsAutoStart = runsAutoStart
-        pinnedAccountIds = UserDefaults.standard.stringArray(forKey: Self.pinnedStorageKey) ?? []
-        cachedRemovedDefaults = Set(UserDefaults.standard.stringArray(forKey: Self.removedDefaultsStorageKey) ?? [])
-        cachedDisabledAutoStart = Set(UserDefaults.standard.stringArray(forKey: Self.disabledAutoStartAccountsKey) ?? [])
-        cachedHiddenAccounts = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenStorageKey) ?? [])
-        let rawStarts = UserDefaults.standard.dictionary(forKey: "autoStart.lastStarts") as? [String: Double] ?? [:]
+        pinnedAccountIds = defaults.stringArray(forKey: Self.pinnedStorageKey) ?? []
+        cachedRemovedDefaults = Set(defaults.stringArray(forKey: Self.removedDefaultsStorageKey) ?? [])
+        cachedDisabledAutoStart = Set(defaults.stringArray(forKey: Self.disabledAutoStartAccountsKey) ?? [])
+        cachedHiddenAccounts = Set(defaults.stringArray(forKey: Self.hiddenStorageKey) ?? [])
+        var rawStarts = defaults.dictionary(forKey: "autoStart.lastStarts") as? [String: Double] ?? [:]
+        if let legacy = rawStarts.removeValue(forKey: "claude.fh") {
+            rawStarts["claude.five_hour"] = max(legacy, rawStarts["claude.five_hour"] ?? legacy)
+        }
         cachedLastStarts = rawStarts.mapValues { Date(timeIntervalSince1970: $0) }
-        let rawLockouts = UserDefaults.standard.dictionary(forKey: Self.depletedLockoutStorageKey) as? [String: Double] ?? [:]
+        let rawLockouts = defaults.dictionary(forKey: Self.depletedLockoutStorageKey) as? [String: Double] ?? [:]
         let now = Date()
         depletedLockoutUntil = rawLockouts.compactMapValues { ts in
             let d = Date(timeIntervalSince1970: ts)
             return d > now ? d : nil
         }
-        syncConnectedAccounts()
+        if testMode {
+            _autoStartClaude = AppStorage(wrappedValue: true, "autoStart.claude", store: defaults)
+            _autoStartCodex = AppStorage(wrappedValue: true, "autoStart.codex", store: defaults)
+            _autoStartAntigravity = AppStorage(wrappedValue: true, "autoStart.antigravity", store: defaults)
+            _claudeEnabled = AppStorage(wrappedValue: true, "enabled.claude", store: defaults)
+            _codexEnabled = AppStorage(wrappedValue: true, "enabled.codex", store: defaults)
+            _antigravityEnabled = AppStorage(wrappedValue: true, "enabled.antigravity", store: defaults)
+            _refreshMinutes = AppStorage(wrappedValue: 15, "refreshMinutes", store: defaults)
+            _showRemaining = AppStorage(wrappedValue: true, "showRemaining", store: defaults)
+            _showAccountLabels = AppStorage(wrappedValue: true, "showAccountLabels", store: defaults)
+            _showSubType = AppStorage(wrappedValue: true, "showSubType", store: defaults)
+            _multiAccountEnabled = AppStorage(wrappedValue: true, "multiAccountEnabled", store: defaults)
+            _showAgyThirdParty = AppStorage(wrappedValue: false, "agy.showThirdParty", store: defaults)
+            _depletedTimeMode = AppStorage(wrappedValue: .clock, "depletedTimeMode", store: defaults)
+            _panelResetClock = AppStorage(wrappedValue: false, "panelResetClock", store: defaults)
+            _appearanceMode = AppStorage(wrappedValue: .system, "appearanceMode", store: defaults)
+            _panelTab = AppStorage(wrappedValue: .priority, "panelTab", store: defaults)
+            _menuBarStyle = AppStorage(wrappedValue: .perAgent, "menuBarStyle", store: defaults)
+            _refreshCustomMinutes = AppStorage(wrappedValue: 15, "refreshCustomMinutes", store: defaults)
+            _hiderEnabled = AppStorage(wrappedValue: true, "hider.enabled", store: defaults)
+            _rehideSeconds = AppStorage(wrappedValue: 15, "hider.rehideSeconds", store: defaults)
+            showSubscriptionDates = true
+            hiddenSubscriptionAccountIds = []
+            manualSubscriptionExpiries = [:]
+            manualSubscriptionMonthlyDays = [:]
+            terminalLauncher = { _ in }
+            executableResolver = { _, _ in nil }
+            accounts = Provider.allCases.map {
+                ConnectedAccount(id: "default.\($0.rawValue)", provider: $0, label: "Default", sandboxDir: nil)
+            }
+        } else {
+            syncConnectedAccounts()
+        }
         scheduleRefreshTimer()
         let wsnc = NSWorkspace.shared.notificationCenter
         // Pause background refresh & auto-start timers across Mac sleep so an expired
@@ -646,7 +687,7 @@ final class UsageStore: ObservableObject {
 
     /// Sends the starting message; replaced by a recorder in `--test-autostart`.
     var sender: @Sendable (Provider, String) -> Result<Void, String> = { AutoStart.start($0, windowID: $1) }
-    var testMode = false
+    private let testMode: Bool
     /// When the next scheduled check fires (for the self-test).
     private(set) var nextCheckDate: Date?
 
@@ -720,18 +761,12 @@ final class UsageStore: ObservableObject {
         return accountReports[account.id]
     }
 
-    /// Whether the default account's last read succeeded (a failed read keeps the older reading).
-    private func autoStartReportIsFresh(for provider: Provider) -> Bool {
-        if autoStartReportsOverrideForTest != nil { return true }
-        guard let account = accounts(for: provider).first(where: \.isDefault) else { return false }
-        return !failedReadAccountIds.contains(account.id)
-    }
     private var failedReadAccountIds: Set<String> = []
 
     /// Starts every free 5-hour window and refreshes each agent's auto-start line.
     /// `force` (manual Refresh) drops failure backoffs and stale "already started" marks for
     /// windows that are confirmed free, so the starting message is sent again right away.
-    func evaluateAutoStart(now: Date = Date(), force: Bool = false) {
+    func evaluateAutoStart(now: Date = Date(), force: Bool = false, freshAccountIDs: Set<String> = []) {
         guard runsAutoStart else { return }
         var next: Date?
         for provider in Provider.allCases {
@@ -739,22 +774,43 @@ final class UsageStore: ObservableObject {
                 setAutoStartStatus(provider, nil)
                 continue
             }
-            let windows = AutoStart.startable(report)
+            if let blocker = autoStartBlocker(report) {
+                setAutoStartStatus(provider, blocker)
+                continue
+            }
+            // A session whose weekly limit is used up waits for that limit's reset: a start
+            // then would only bill paid extra usage. Check again right after that reset.
+            var weeklyBlock: Date?
+            let windows = AutoStart.startable(report).filter { window in
+                guard let reset = report.exhaustedWeeklyReset(for: window, now: now) else { return true }
+                weeklyBlock = min(weeklyBlock ?? reset, reset)
+                return false
+            }
+            if let weeklyBlock { next = min(next ?? weeklyBlock, weeklyBlock) }
+            if windows.isEmpty, let weeklyBlock {
+                if !starting.values.contains(provider) {
+                    setAutoStartStatus(provider, "Auto-start: weekly limit used up until \(Format.clock(weeklyBlock))")
+                }
+                continue
+            }
             if windows.isEmpty {
                 // Nothing this app can start; drop any old line unless a send is still running.
                 if !starting.values.contains(provider) { setAutoStartStatus(provider, nil) }
                 continue
             }
             // Only a reading from this check proves the window is free; a kept older one doesn't.
-            let readingIsFresh = autoStartReportIsFresh(for: provider)
+            let readingIsFresh = autoStartReportsOverrideForTest != nil || accounts(for: provider).contains {
+                $0.isDefault && freshAccountIDs.contains($0.id) && !failedReadAccountIds.contains($0.id)
+            }
             var nextReset: Date?
             for window in windows {
                 let key = window.id
                 let isFree = AutoStart.isFree(window, now: now)
+                let confirmed = readingIsFresh && (window.resetsAt.map { $0 > now || $0 <= report.observedAt } ?? true)
                 // Manual Refresh retries a window this check read as free: drop its failure backoff,
                 // and forget an earlier start that didn't hold. A window with a future reset time may be
                 // running at under 0.5%, so its start record stays and keeps it from being sent twice.
-                if force, isFree, readingIsFresh, starting[key] == nil {
+                if force, isFree, confirmed, starting[key] == nil {
                     lastFailures[key] = nil
                     let noRunningWindow = window.resetsAt.map { $0 <= now } ?? true
                     if noRunningWindow, let previous = lastStarts[key],
@@ -767,7 +823,7 @@ final class UsageStore: ObservableObject {
                 let started = lastStarts[key]
                 let due = started.map { now.timeIntervalSince($0) >= AutoStart.window - 120 } ?? true
                 let backedOff = lastFailures[key].map { now.timeIntervalSince($0) < 30 * 60 } ?? false
-                if isFree, due, !backedOff, starting[key] == nil {
+                if confirmed, isFree, due, !backedOff, starting[key] == nil {
                     start(provider, windowID: key, title: window.title)
                 }
                 // Check again right after this window's reset (or the one we started ends).
@@ -784,7 +840,7 @@ final class UsageStore: ObservableObject {
             }
             if failing, autoStartStatus[provider] != nil { continue }
             if let nextReset {
-                setAutoStartStatus(provider, "Auto-start: next window at \(Format.clock(nextReset))")
+                setAutoStartStatus(provider, "Auto-start: next window at \(Format.shortClock(nextReset))")
                 continue
             }
             // No reset time to show: keep "started …" only briefly, while the account counts the message.
@@ -823,15 +879,17 @@ final class UsageStore: ObservableObject {
             let result = await runBlocking { send(provider, windowID) }
             starting[windowID] = nil
             // Turned off while sending: keep the record, but show no line.
-            let showsLine = isEnabled(provider) && autoStarts(provider)
+            let current = isEnabled(provider) && autoStarts(provider) ? autoStartReport(for: provider) : nil
+            // A blocker read while this send ran (e.g. a sign-out) is newer than this result.
+            let blocker = current.flatMap { autoStartBlocker($0) }
             switch result {
             case .success:
                 var starts = lastStarts
                 starts[windowID] = Date()
                 lastStarts = starts
                 lastFailures[windowID] = nil
-                setAutoStartStatus(provider, showsLine ? "Auto-start: started \(title) at \(Format.clock(Date()))" : nil)
-                guard showsLine else { return }
+                setAutoStartStatus(provider, blocker ?? current.map { _ in "Auto-start: started \(title) at \(Format.shortClock(Date()))" })
+                guard current != nil, blocker == nil else { return }
                 // Read the new reset time once the account has counted the message.
                 guard runsAutoStart, !testMode else { return }
                 try? await Task.sleep(for: .seconds(45))
@@ -839,9 +897,18 @@ final class UsageStore: ObservableObject {
                 refreshForAutoStart()
             case .failure(let problem):
                 lastFailures[windowID] = Date()
-                setAutoStartStatus(provider, showsLine ? "Auto-start: \(problem)" : nil)
+                setAutoStartStatus(provider, blocker ?? current.map { _ in "Auto-start: \(problem)" })
             }
         }
+    }
+
+    /// Why auto-start can't send for this reading at all (no usable CLI sign-in), if so.
+    private func autoStartBlocker(_ report: ProviderReport) -> String? {
+        if let problem = report.autoStartProblem { return "Auto-start: \(problem)" }
+        if report.cliConnection == .signedOut || report.cliConnection == .missing {
+            return "Auto-start: \(report.problem ?? "Reconnect the CLI.")"
+        }
+        return nil
     }
 
     /// Publishes only real changes, so routine checks don't redraw the panel and menu bar.
@@ -908,6 +975,7 @@ final class UsageStore: ObservableObject {
             }
             return
         }
+        guard !testMode else { return }
         if force {
             isSleeping = false
             isScreenLocked = false
@@ -959,6 +1027,12 @@ final class UsageStore: ObservableObject {
                     let backoffSeconds: TimeInterval = min(30 * 60, count == 1 ? 120 : (count == 2 ? 300 : 900))
                     accountBackoffUntil[account.id] = finishedAt.addingTimeInterval(backoffSeconds)
                     // Keep prior good windows on transient failure when we already have data.
+                    if var retained = nextAccountReports[account.id] {
+                        if report.cliConnection != .unknown { retained.cliConnection = report.cliConnection }
+                        retained.autoStartProblem = report.autoStartProblem
+                        retained.problem = report.problem
+                        nextAccountReports[account.id] = retained
+                    }
                     if nextAccountReports[account.id] == nil {
                         nextAccountReports[account.id] = report
                     }
@@ -966,7 +1040,14 @@ final class UsageStore: ObservableObject {
                     failedReadAccountIds.remove(account.id)
                     accountFailureCounts[account.id] = 0
                     accountBackoffUntil.removeValue(forKey: account.id)
-                    nextAccountReports[account.id] = report
+                    var reading = report
+                    if reading.cliConnection == .unknown, let previous = nextAccountReports[account.id] {
+                        reading.cliConnection = previous.cliConnection
+                        if previous.cliConnection == .signedOut {
+                            reading.autoStartProblem = previous.autoStartProblem ?? previous.problem
+                        }
+                    }
+                    nextAccountReports[account.id] = reading
                     if updateDepletedLockout(accountId: account.id, report: report, now: finishedAt) {
                         lockoutsChanged = true
                     }
@@ -979,7 +1060,7 @@ final class UsageStore: ObservableObject {
             accountReports = nextAccountReports.filter { validIds.contains($0.key) }
             rebuildProviderReports()
             lastRefresh = finishedAt
-            evaluateAutoStart(force: force)
+            evaluateAutoStart(now: finishedAt, force: force, freshAccountIDs: Set(fresh.map { $0.0.id }))
             endRefresh(wasForced: force)
         }
     }
@@ -1016,7 +1097,7 @@ final class UsageStore: ObservableObject {
         let now = Date()
         let active = depletedLockoutUntil.filter { $0.value > now }
         depletedLockoutUntil = active
-        UserDefaults.standard.set(active.mapValues(\.timeIntervalSince1970), forKey: Self.depletedLockoutStorageKey)
+        defaults.set(active.mapValues(\.timeIntervalSince1970), forKey: Self.depletedLockoutStorageKey)
     }
 
     /// Maintains 5-hour depleted lockout hysteresis so small API fluctuations (e.g. Antigravity
@@ -1415,7 +1496,7 @@ final class UsageStore: ObservableObject {
         set {
             guard newValue != cachedRemovedDefaults else { return }
             cachedRemovedDefaults = newValue
-            UserDefaults.standard.set(Array(newValue), forKey: Self.removedDefaultsStorageKey)
+            defaults.set(Array(newValue), forKey: Self.removedDefaultsStorageKey)
         }
     }
 
@@ -1426,18 +1507,19 @@ final class UsageStore: ObservableObject {
             guard newValue != cachedDisabledAutoStart else { return }
             objectWillChange.send()
             cachedDisabledAutoStart = newValue
-            UserDefaults.standard.set(Array(newValue), forKey: Self.disabledAutoStartAccountsKey)
+            defaults.set(Array(newValue), forKey: Self.disabledAutoStartAccountsKey)
         }
     }
 
     func autoStarts(_ account: ConnectedAccount) -> Bool {
-        if account.isDefault && !autoStarts(account.provider) {
+        if !account.isDefault || !autoStarts(account.provider) {
             return false
         }
         return !disabledAutoStartAccountIds.contains(account.id)
     }
 
     func setAutoStart(_ account: ConnectedAccount, _ value: Bool) {
+        guard account.isDefault else { return }
         // The default card's switch can turn auto-start back on even when the agent-wide switch is off.
         if value, account.isDefault, !autoStarts(account.provider) {
             switch account.provider {
@@ -1463,7 +1545,7 @@ final class UsageStore: ObservableObject {
             guard newValue != cachedHiddenAccounts else { return }
             objectWillChange.send()
             cachedHiddenAccounts = newValue
-            UserDefaults.standard.set(Array(newValue), forKey: Self.hiddenStorageKey)
+            defaults.set(Array(newValue), forKey: Self.hiddenStorageKey)
         }
     }
 
@@ -1513,12 +1595,12 @@ final class UsageStore: ObservableObject {
     func pinAccount(_ account: ConnectedAccount) {
         guard !pinnedAccountIds.contains(account.id) else { return }
         pinnedAccountIds.append(account.id)
-        UserDefaults.standard.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
+        defaults.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
     }
 
     func unpinAccount(_ account: ConnectedAccount) {
         pinnedAccountIds.removeAll { $0 == account.id }
-        UserDefaults.standard.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
+        defaults.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
     }
 
     func movePinnedAccount(from sourceIndex: Int, to targetIndex: Int) {
@@ -1536,7 +1618,7 @@ final class UsageStore: ObservableObject {
               let rawTo = pinnedAccountIds.firstIndex(of: anchorId) else { return }
         pinnedAccountIds.remove(at: rawFrom)
         pinnedAccountIds.insert(movingId, at: rawTo)
-        UserDefaults.standard.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
+        defaults.set(pinnedAccountIds, forKey: Self.pinnedStorageKey)
     }
 
     /// An account is "out" when its 5-hour session (honoring lockout hysteresis) or weekly limit is used up.
@@ -1603,7 +1685,7 @@ final class UsageStore: ObservableObject {
 
     func syncConnectedAccounts() {
         var saved: [ConnectedAccount] = []
-        if let data = UserDefaults.standard.data(forKey: Self.accountsStorageKey),
+        if let data = defaults.data(forKey: Self.accountsStorageKey),
            let decoded = try? JSONDecoder().decode([ConnectedAccount].self, from: data) {
             saved = decoded
         }
@@ -1652,20 +1734,20 @@ final class UsageStore: ObservableObject {
         if merged != accounts {
             accounts = merged
             saveAccounts(merged)
-        } else if UserDefaults.standard.data(forKey: Self.accountsStorageKey) == nil {
+        } else if defaults.data(forKey: Self.accountsStorageKey) == nil {
             saveAccounts(merged)
         }
         let validIds = Set(merged.map(\.id))
         let prunedPinned = pinnedAccountIds.filter { validIds.contains($0) }
         if prunedPinned != pinnedAccountIds {
             pinnedAccountIds = prunedPinned
-            UserDefaults.standard.set(prunedPinned, forKey: Self.pinnedStorageKey)
+            defaults.set(prunedPinned, forKey: Self.pinnedStorageKey)
         }
     }
 
     private func saveAccounts(_ list: [ConnectedAccount]) {
         if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: Self.accountsStorageKey)
+            defaults.set(data, forKey: Self.accountsStorageKey)
         }
     }
 
@@ -1742,14 +1824,30 @@ final class UsageStore: ObservableObject {
         }
         if !isEnabled(provider) { setEnabled(provider, true) }
 
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = [
-            "-e", "tell application \"Terminal\" to activate",
-            "-e", "tell application \"Terminal\" to do script \"\(escaped)\""
-        ]
-        try? process.run()
+        terminalLauncher(command)
+    }
+
+    /// Opens Terminal with a command; replaced by a recorder in `--test-autostart`.
+    var terminalLauncher: (String) -> Void = { CLIReconnect.openTerminal($0) }
+    /// Finds a provider's CLI; the self-test uses none, so it never touches the live path cache.
+    var executableResolver: (Provider, String) -> URL? = { CLIReconnect.executable(for: $0, home: $1) }
+
+    /// The CLI behind this account reported that it is signed out.
+    func isDisconnected(_ account: ConnectedAccount) -> Bool {
+        report(for: account)?.cliConnection == .signedOut
+    }
+
+    /// Runs the provider's sign-in for this account in Terminal, then reads the account
+    /// again on the next check instead of waiting out a failure backoff.
+    func reconnectAccount(_ account: ConnectedAccount) {
+        let home = NSHomeDirectory()
+        let command = CLIReconnect.command(provider: account.provider, sandboxDir: account.sandboxDir,
+                                           executable: executableResolver(account.provider, home),
+                                           home: home)
+        terminalLauncher(command)
+        accountBackoffUntil[account.id] = nil
+        accountFailureCounts[account.id] = 0
+        lastAccountCheckedAt[account.id] = nil
     }
 
     func removeAccount(_ account: ConnectedAccount) {

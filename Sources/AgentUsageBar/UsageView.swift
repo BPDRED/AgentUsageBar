@@ -48,6 +48,10 @@ private struct PanelTheme {
     var accent: Color { mono ? gray : Color(hex: 0x0a84ff) }
     var warn: Color { mono ? gray : (dark ? Color(hex: 0xff9f0a) : Color(hex: 0xff9500)) }
     var red: Color { mono ? gray : (dark ? Color(hex: 0xff453a) : Color(hex: 0xff3b30)) }
+    /// Orange for warning icons and text: at least 4.5:1 against the card in both modes.
+    var warnStrong: Color { dark ? Color(hex: 0xff9f0a) : Color(hex: 0xc93400) }
+    /// Fill behind white button text (about 5.8:1), the same in both modes.
+    var actionFill: Color { Color(hex: 0x0062cc) }
 
     func barColor(used: Double) -> Color {
         used >= 90 ? red : (used >= 75 ? warn : accent)
@@ -372,11 +376,10 @@ struct UsagePanel: View {
                 ForEach(Provider.allCases) { provider in
                     let provAccounts = store.activeAccounts(for: provider)
                     let hasMultiple = provAccounts.count > 1
-                    ForEach(Array(provAccounts.enumerated()), id: \.element.id) { index, account in
+                    ForEach(provAccounts) { account in
                         AccountSectionCard(
                             provider: provider,
                             account: account,
-                            isPrimaryAccount: index == 0,
                             hasMultipleAccounts: hasMultiple,
                             report: store.report(for: account),
                             store: store,
@@ -552,12 +555,14 @@ struct UsagePanel: View {
         dragGesture: AnyGesture<Void>? = nil
     ) -> some View {
         let isOut = store.isAccountOut(acc)
-        let t = isOut ? baseTheme.monochrome() : baseTheme
+        let disconnected = store.isDisconnected(acc)
+        let t = isOut || disconnected ? baseTheme.monochrome() : baseTheme
         let rep = store.report(for: acc)
         let showAccLabel = store.showAccountLabels && !acc.label.trimmingCharacters(in: .whitespaces).isEmpty
 
-        let weekly = rep?.weeklyWindow(showAgyThirdParty: store.showAgyThirdParty)
-            ?? rep?.sessionWindow(showAgyThirdParty: store.showAgyThirdParty)
+        // Leads with the weekly limit; without one, the session, labelled as the session.
+        let headline = rep?.priorityHeadline
+        let weekly = headline?.window
         let session = rep?.sessionWindow(showAgyThirdParty: store.showAgyThirdParty)
 
         let weekRem = weekly.map { max(0.0, min(100.0, 100.0 - $0.usedPercent)) } ?? 100.0
@@ -570,101 +575,110 @@ struct UsagePanel: View {
         let bankedUrgent = banked?.expiresAt.map { $0.timeIntervalSince(now) < 5 * 86_400 || (banked?.expiresSoon(now: now) ?? false) } ?? false
 
         return HStack(spacing: 10) {
-            CircularGaugeView(
-                provider: acc.provider,
-                remainingPercent: weekRem,
-                strokeColor: t.accent,
-                trackColor: t.track,
-                iconColor: t.fg.opacity(0.88)
-            )
+            Group {
+                CircularGaugeView(
+                    provider: acc.provider,
+                    remainingPercent: weekRem,
+                    strokeColor: t.accent,
+                    trackColor: t.track,
+                    iconColor: t.fg.opacity(0.88)
+                )
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 4) {
-                    Text("Weekly")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(t.fg)
-                    if let wr = weekly?.resetsAt {
-                        Text("·")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(t.faint)
-                        Text(Format.resetDateShort(wr))
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 4) {
+                        Text(headline?.title ?? "Weekly")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(t.fg)
+                        if let wr = weekly?.resetsAt {
+                            Text("·")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(t.faint)
+                            Text(Format.resetDateShort(wr))
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(t.muted)
+                        }
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    HStack(spacing: 4) {
+                        if let weekly {
+                            let weekUsed = max(0.0, min(100.0, weekly.usedPercent))
+                            let weekPct = Int((store.showRemaining ? (100.0 - weekUsed) : weekUsed).rounded())
+                            Text("\(weekPct)%")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(t.providerNameColor(acc.provider))
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.faint)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Text(acc.provider.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(t.providerNameColor(acc.provider))
+                            .fixedSize(horizontal: true, vertical: false)
+                        if showAccLabel {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.faint)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(acc.label)
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.muted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        if let bankedDays {
+                            let resetColor = bankedUrgent ? t.red : t.muted
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.faint)
+                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(resetColor)
+                                Text("\(bankedDays)d")
+                                    .font(.system(size: 11, weight: bankedUrgent ? .semibold : .regular).monospacedDigit())
+                                    .foregroundStyle(resetColor)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+            }
+            .opacity(disconnected ? 0.5 : 1)
+
+            if disconnected {
+                ReconnectButton(theme: baseTheme, compact: true, help: reconnectHelp(acc, rep)) {
+                    store.reconnectAccount(acc)
+                }
+            } else {
+                VStack(alignment: .trailing, spacing: 1.5) {
+                    if let session, let rem = sessionRem, let used = sessionUsed {
+                        let pctShown = Int((store.showRemaining ? rem : used).rounded())
+                        Text("\(pctShown)% \(store.showRemaining ? "left" : "used")")
+                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(sessionIsUsedUp ? t.red : t.fg)
+                        Text(formattedReset(session, now: now, isUsedUp: sessionIsUsedUp))
                             .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(sessionIsUsedUp ? t.red : t.muted)
+                    } else {
+                        Text(rep == nil ? "…" : "—")
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(t.muted)
+                        Text("No session")
+                            .font(.system(size: 11))
+                            .foregroundStyle(t.faint)
                     }
                 }
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-
-                HStack(spacing: 4) {
-                    if let weekly {
-                        let weekUsed = max(0.0, min(100.0, weekly.usedPercent))
-                        let weekPct = Int((store.showRemaining ? (100.0 - weekUsed) : weekUsed).rounded())
-                        Text("\(weekPct)%")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .foregroundStyle(t.providerNameColor(acc.provider))
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(t.faint)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Text(acc.provider.displayName)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(t.providerNameColor(acc.provider))
-                        .fixedSize(horizontal: true, vertical: false)
-                    if showAccLabel {
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(t.faint)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text(acc.label)
-                            .font(.system(size: 11))
-                            .foregroundStyle(t.muted)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    if let bankedDays {
-                        let resetColor = bankedUrgent ? t.red : t.muted
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(t.faint)
-                            .fixedSize(horizontal: true, vertical: false)
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(resetColor)
-                            Text("\(bankedDays)d")
-                                .font(.system(size: 11, weight: bankedUrgent ? .semibold : .regular).monospacedDigit())
-                                .foregroundStyle(resetColor)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .layoutPriority(1)
-
-            VStack(alignment: .trailing, spacing: 1.5) {
-                if let session, let rem = sessionRem, let used = sessionUsed {
-                    let pctShown = Int((store.showRemaining ? rem : used).rounded())
-                    Text("\(pctShown)% \(store.showRemaining ? "left" : "used")")
-                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(sessionIsUsedUp ? t.red : t.fg)
-                    Text(formattedReset(session, now: now, isUsedUp: sessionIsUsedUp))
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(sessionIsUsedUp ? t.red : t.muted)
-                } else {
-                    Text(rep == nil ? "…" : "—")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(t.muted)
-                    Text("No session")
-                        .font(.system(size: 11))
-                        .foregroundStyle(t.faint)
-                }
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
 
             if showDragGrip {
                 let grip = DragGripIcon(color: isDragging ? t.accent : t.faint)
@@ -684,8 +698,8 @@ struct UsagePanel: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(isDragging ? t.card : Color.clear)
         )
-        .opacity(isOut ? 0.6 : 1)
-        .help(isOut ? "\(acc.provider.displayName) is used up" : "")
+        .opacity(isOut && !disconnected ? 0.6 : 1)
+        .help(disconnected ? "" : (isOut ? "\(acc.provider.displayName) is used up" : ""))
     }
 
     private func priorityResetRow(_ item: ResetItem, theme t: PanelTheme, now: Date) -> some View {
@@ -1850,7 +1864,6 @@ private struct CompactAppleSlider: View {
 private struct AccountSectionCard: View {
     let provider: Provider
     let account: ConnectedAccount
-    let isPrimaryAccount: Bool
     let hasMultipleAccounts: Bool
     let report: ProviderReport?
     @ObservedObject var store: UsageStore
@@ -1886,31 +1899,58 @@ private struct AccountSectionCard: View {
             codexHintTask = nil
             codexAutoHintActive = false
         }
-        .opacity(theme.mono ? 0.6 : 1)
+        // Signed out dims its parts instead, so the Reconnect button keeps full contrast.
+        .opacity(theme.mono && !disconnected ? 0.6 : 1)
     }
+
+    private var disconnected: Bool { store.isDisconnected(account) }
+    /// Colors for the usage parts: gray while signed out.
+    private var usageTheme: PanelTheme { disconnected ? theme.monochrome() : theme }
 
     private var headerStrip: some View {
         let showAccLabel = store.showAccountLabels && !account.label.trimmingCharacters(in: .whitespaces).isEmpty
         let planText = report?.plan?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPlan = planText?.isEmpty == false
         let bankedList = report?.displayedBankedResets(now: now) ?? []
-        let autoTime = isPrimaryAccount && store.autoStarts(account)
-            ? compactAutoStartTime(store.autoStartStatus[provider])
+        let indicator = account.isDefault && store.autoStarts(account)
+            ? AutoStartIndicator(store.autoStartStatus[provider])
             : nil
 
-        return ZStack {
-            // Centered middle unboxed indicators (Auto-start + Banked resets)
+        // Three columns: spacers center the indicators in leftover space without starving the account/plan pill.
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                UnboxedProviderIcon(provider: provider, size: 16, muted: theme.mono || disconnected)
+                    .opacity(disconnected ? 0.55 : 1)
+                Text(provider.displayName)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(disconnected ? theme.muted : theme.providerNameColor(provider))
+            }
+            .fixedSize()
+            .layoutPriority(3)
+
+            Spacer(minLength: 0)
+
             HStack(spacing: 8) {
-                if let autoTime {
+                if let indicator, let status = store.autoStartStatus[provider] {
                     HStack(spacing: 3) {
-                        Image(systemName: "timer")
-                            .font(.system(size: 10))
-                            .foregroundStyle(theme.faint)
-                        Text(autoTime)
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(theme.muted)
+                        switch indicator {
+                        case .error:
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(theme.mono ? theme.muted : theme.warnStrong)
+                        case .starting, .time:
+                            Image(systemName: "timer")
+                            if case .time(let clock) = indicator {
+                                Text(clock).monospacedDigit().foregroundStyle(theme.muted)
+                            } else {
+                                Text("…")
+                            }
+                        }
                     }
-                    .help(store.autoStartStatus[provider] ?? "")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(theme.muted)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(status)
+                    .help(status)
                 }
                 ForEach(Array(bankedList.enumerated()), id: \.offset) { _, reset in
                     if let expires = reset.expiresAt {
@@ -1929,20 +1969,15 @@ private struct AccountSectionCard: View {
                     }
                 }
             }
+            .fixedSize()
+            .layoutPriority(2)
 
-            // Left: Unboxed colored icon + Colored Provider Name | Right: ONE blue white-text pill
-            HStack {
-                HStack(spacing: 7) {
-                    UnboxedProviderIcon(provider: provider, size: 16, muted: theme.mono)
-                    Text(provider.displayName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(theme.providerNameColor(provider))
-                }
+            Spacer(minLength: 0)
 
-                Spacer()
-
-                rightPill(showAccLabel: showAccLabel, hasPlan: hasPlan, plan: planText ?? "")
-            }
+            rightPill(showAccLabel: showAccLabel, hasPlan: hasPlan, plan: planText ?? "")
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
         }
         .padding(.horizontal, 12)
         .padding(.top, 7)
@@ -1963,6 +1998,7 @@ private struct AccountSectionCard: View {
                 Text(plan)
                     .font(.system(size: 10, weight: .heavy))
                     .foregroundStyle(.white)
+                    .fixedSize()
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 2.5)
@@ -1991,8 +2027,12 @@ private struct AccountSectionCard: View {
 
         return VStack(alignment: .leading, spacing: 3) {
             if let report {
+                if disconnected {
+                    reconnectRow(report)
+                }
                 ForEach(displayedWindows) { window in
-                    UsageMetricRow(window: window, store: store, theme: theme, now: now)
+                    UsageMetricRow(window: window, store: store, theme: usageTheme, now: now)
+                        .opacity(disconnected ? 0.5 : 1)
                         .transition(.opacity)
                 }
                 if dueEditorOpen {
@@ -2000,6 +2040,7 @@ private struct AccountSectionCard: View {
                         .transition(.opacity)
                 } else if store.isSubscriptionDateVisible(for: account), let subInfo = store.effectiveSubscriptionExpiry(for: account, now: now) {
                     subscriptionFooter(subInfo)
+                        .opacity(disconnected ? 0.5 : 1)
                         .transition(.opacity)
                 }
                 ForEach(report.notes, id: \.self) { note in
@@ -2009,10 +2050,10 @@ private struct AccountSectionCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 2)
                 }
-                if let problem = report.problem {
+                if let problem = report.problem, !disconnected {
                     Label(problem, systemImage: "exclamationmark.triangle")
                         .font(.system(size: 11))
-                        .foregroundStyle(theme.warn)
+                        .foregroundStyle(theme.mono ? theme.muted : theme.warnStrong)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 2)
                 }
@@ -2058,6 +2099,24 @@ private struct AccountSectionCard: View {
                 .modifier(subscriptionGestures)
         )
         .background(theme.card)
+    }
+
+    /// "Signed out" with a Reconnect button, at full contrast above the grayed usage.
+    private func reconnectRow(_ report: ProviderReport) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.warnStrong)
+            Text("Signed out")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(theme.fg)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            ReconnectButton(theme: theme, help: reconnectHelp(account, report)) {
+                store.reconnectAccount(account)
+            }
+        }
+        .padding(.bottom, 3)
     }
 
     private var subscriptionGestures: SubscriptionGestures {
@@ -2648,11 +2707,57 @@ private func compactWindowLabel(_ title: String) -> String {
     return short
 }
 
-private func compactAutoStartTime(_ status: String?) -> String? {
-    guard let status, !status.isEmpty else { return nil }
-    if status.contains("starting ") { return "…" }
-    if let range = status.range(of: #"\b\d{1,2}:\d{2}\b"#, options: .regularExpression) {
-        return String(status[range])
+enum AutoStartIndicator: Equatable {
+    case starting
+    case time(String)
+    case error
+
+    init?(_ status: String?) {
+        guard let status, !status.isEmpty else { return nil }
+        if status.hasPrefix("Auto-start: starting ") || status == "Auto-start: starting…" {
+            self = .starting
+        } else if (status.hasPrefix("Auto-start: next window at ") || status.hasPrefix("Auto-start: started ")),
+                  let at = status.range(of: " at ", options: .backwards),
+                  let clock = status[at.upperBound...].range(of: #"\b\d{1,2}:\d{2}$"#, options: .regularExpression) {
+            self = .time(String(status[clock]))
+        } else {
+            self = .error
+        }
     }
-    return nil
+}
+
+/// Tooltip for a signed-out account's Reconnect button.
+private func reconnectHelp(_ account: ConnectedAccount, _ report: ProviderReport?) -> String {
+    let reason = report?.problem ?? report?.autoStartProblem ?? "\(account.provider.displayName) is signed out."
+    return "\(reason) Opens Terminal and runs the sign-in for this account."
+}
+
+/// Full-contrast "Reconnect" action shown on a signed-out account. It is a real button,
+/// so clicks on it never reach the card's double-click and hold gestures.
+private struct ReconnectButton: View {
+    let theme: PanelTheme
+    var compact = false
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: compact ? 9.5 : 10, weight: .bold))
+                Text("Reconnect")
+                    .font(.system(size: compact ? 11 : 11.5, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, compact ? 8 : 10)
+            .padding(.vertical, compact ? 3.5 : 4.5)
+            .background(Capsule().fill(theme.actionFill))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(help)
+        .accessibilityLabel("Reconnect")
+        .accessibilityHint(help)
+    }
 }

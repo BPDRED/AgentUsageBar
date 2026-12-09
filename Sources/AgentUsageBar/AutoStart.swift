@@ -44,13 +44,13 @@ enum AutoStart {
             }
             let environment = CodexReader.environment(for: exe, home: home)
             var rejectedFlags = false
-            let first = run(exe, arguments(ignoreRules: true), environment, in: folder) { status, _ in
+            let first = run(exe, arguments(ignoreRules: true), environment, in: folder) { status, _, _ in
                 rejectedFlags = status == 2
                 return status == 0 ? nil : "Codex couldn't send the starting message (exit \(status))."
             }
             // Exit 2 is a command-line usage error (nothing was sent): older Codex builds lack `--ignore-rules`.
             guard rejectedFlags else { return first }
-            return run(exe, arguments(ignoreRules: false), environment, in: folder) { status, _ in
+            return run(exe, arguments(ignoreRules: false), environment, in: folder) { status, _, _ in
                 status == 0 ? nil : "Codex couldn't send the starting message (exit \(status))."
             }
         case .antigravity:
@@ -60,20 +60,37 @@ enum AutoStart {
             env["PATH"] = [exe.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin",
                            env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
             let arguments = ["-p", prompt, "--model", model, "--output-format", "json", "--print-timeout", "100s"]
-            return run(exe, arguments, env, in: folder) { status, output in
-                let text = String(decoding: output, as: UTF8.self)
-                return status == 0 && text.contains("\"SUCCESS\"") ? nil : "Antigravity couldn't send the starting message."
+            return run(exe, arguments, env, in: folder) { status, stdout, _ in
+                antigravityConfirmed(status, stdout) ? nil : "Antigravity couldn't confirm the starting message."
             }
         case .claude:
             guard let exe = ClaudeReader.executable(home: home) else {
-                return .failure("Needs a Claude sign-in this app can use: the Claude Code CLI, or the Keychain sign-in (option C).")
+                return .failure(ClaudeReader.missingCLI)
             }
             let arguments = ["-p", prompt, "--model", "haiku", "--tools", "", "--no-session-persistence",
                              "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "",
-                             "--settings", "{\"disableAllHooks\":true}"]
-            return run(exe, arguments, ClaudeReader.environment(for: exe, home: home), in: folder) { status, _ in
-                status == 0 ? nil : "Claude Code couldn't send the starting message (exit \(status))."
-            }
+                             "--settings", "{\"disableAllHooks\":true}", "--output-format", "json"]
+            return run(exe, arguments, ClaudeReader.environment(for: exe, home: home), in: folder,
+                       includeStderr: true, check: claudeStartProblem)
+        }
+    }
+
+    static func claudeStartProblem(_ status: Int32, _ stdout: Data, _ stderr: Data = Data()) -> String? {
+        let result = CLIDiagnostic.object(stdout)
+        if status == 0, result?["type"] as? String == "result", result?["is_error"] as? Bool == false { return nil }
+        if CLIDiagnostic.requiresSignIn(stdout) || CLIDiagnostic.requiresSignIn(stderr) { return ClaudeReader.signedOut }
+        return status == 0 ? "Claude Code didn't confirm the starting message."
+            : "Claude Code couldn't send the starting message (exit \(status))."
+    }
+
+    static func antigravityConfirmed(_ status: Int32, _ stdout: Data) -> Bool {
+        guard status == 0, let result = CLIDiagnostic.object(stdout), result["status"] as? String == "SUCCESS" else {
+            return false
+        }
+        // An `agy` print-timeout can still answer SUCCESS with no reply; that sent nothing.
+        return ["response", "result", "text", "output"].contains { key in
+            guard let text = result[key] as? String else { return false }
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 
@@ -156,7 +173,7 @@ enum AutoStart {
               due(0, at: dec8).date == midnight(2027, 1, 1) && due(45, at: dec8).date == midnight(2026, 12, 31))
 
         // Per-card hiding. Debounce is per account, so each account is toggled once per step.
-        let defaults = UserDefaults.standard
+        let defaults = store.defaults
         let savedShow = defaults.object(forKey: "showSubscriptionDates")
         let savedHidden = defaults.object(forKey: "hiddenSubscriptionAccountIds.v1")
         defer {
@@ -215,105 +232,129 @@ enum AutoStart {
     }
 
     private static func run(_ exe: URL, _ arguments: [String], _ environment: [String: String], in folder: URL,
-                            check: (Int32, Data) -> String?) -> Result<Void, String> {
-        guard let (status, output) = Shell.run(exe, arguments, environment: environment, in: folder, timeout: timeout) else {
-            return .failure("The starting message timed out.")
+                            includeStderr: Bool = false, check: (Int32, Data, Data) -> String?) -> Result<Void, String> {
+        guard let output = Shell.run(exe, arguments, environment: environment, in: folder, timeout: timeout, includeStderr: includeStderr) else {
+            return .failure("Couldn't launch the CLI or it timed out sending the starting message.")
         }
-        if let problem = check(status, output) { return .failure(problem) }
+        if let problem = check(output.status, output.stdout, output.stderr) { return .failure(problem) }
         return .success(())
     }
 }
 
+enum CLIDiagnostic {
+    static func object(_ data: Data) -> [String: Any]? {
+        func decode(_ data: Data) -> [String: Any]? {
+            (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        return decode(data) ?? data.split(separator: 0x0A).reversed().lazy.compactMap { decode(Data($0)) }.first
+    }
+
+    static func requiresSignIn(_ data: Data) -> Bool {
+        if let fields = object(data) { return requiresSignIn(fields) }
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).contains { line in
+            let text = line.trimmingCharacters(in: .whitespaces)
+            return !text.hasPrefix("{") && !text.hasPrefix("[") && isAuthMessage(text)
+        }
+    }
+
+    static func requiresSignIn(_ fields: [String: Any]) -> Bool {
+        for key in ["error", "errors", "result", "message", "status", "statusCode", "status_code", "code", "type"] {
+            if let nested = fields[key] as? [String: Any], requiresSignIn(nested) { return true }
+            if let errors = fields[key] as? [String], errors.contains(where: isAuthMessage) { return true }
+            if let message = fields[key] as? String, isAuthMessage(message) { return true }
+            if ["status", "statusCode", "status_code", "code"].contains(key),
+               let value = fields[key] as? NSNumber, value.intValue == 401 { return true }
+        }
+        return false
+    }
+
+    private static func isAuthMessage(_ message: String) -> Bool {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["401", "unauthenticated", "unauthorized", "authentication_error", "auth_required",
+            "not_authenticated", "login_required", "signed_out", "not_logged_in"].contains(text.lowercased()) { return true }
+        return text.range(
+            of: #"(?i)\b(not (?:logged in|signed in|authenticated)|signed out|unauthenticated|unauthorized|authentication (?:failed|required)|login required|(?:please|must) (?:log[ -]?in|sign[ -]?in)|invalid (?:api key|oauth token)|(?:expired|missing) (?:access |oauth )?token|(?:HTTP(?: error)?|API error:?)\s*401)\b|/login\b"#,
+            options: .regularExpression
+        ) != nil
+    }
+}
+
 enum Shell {
+    struct Output {
+        let status: Int32
+        let stdout: Data
+        let stderr: Data
+    }
+
     private static let maxOutputBytes = 4 << 20
 
-    /// Runs to completion with bounded stdout and deadline covering both process exit and pipe EOF.
     static func run(_ executable: URL, _ arguments: [String], environment: [String: String], in folder: URL,
-                    timeout: TimeInterval) -> (Int32, Data)? {
+                    timeout: TimeInterval, includeStderr: Bool = false) -> Output? {
         let process = Process()
-        let output = Pipe()
+        let stdout = Pipe()
+        let stderr = includeStderr ? Pipe() : nil
+        let pipes = [stdout] + (stderr.map { [$0] } ?? [])
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
         process.currentDirectoryURL = folder
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        process.standardOutput = stdout
+        if let stderr { process.standardError = stderr } else { process.standardError = FileHandle.nullDevice }
 
+        // Each pipe drains on its own, so a chatty stderr never blocks or truncates stdout.
+        // Semaphores (not a group) so returning early never leaves an unbalanced wait behind.
         let lock = NSLock()
-        var data = Data()
-        let eof = DispatchSemaphore(value: 0)
-        var eofSignaled = false
-        func signalEOF() {
-            let shouldSignal: Bool = lock.withLock {
-                if eofSignaled { return false }
-                eofSignaled = true
-                return true
-            }
-            if shouldSignal { eof.signal() }
-        }
-
-        let readHandle = output.fileHandleForReading
-        readHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                signalEOF()
-            } else {
-                var overflow = false
-                lock.withLock {
-                    if data.count < maxOutputBytes {
-                        let remaining = maxOutputBytes - data.count
-                        data.append(chunk.prefix(remaining))
-                    } else {
-                        overflow = true
+        var buffers = Array(repeating: Data(), count: pipes.count)
+        let drained = pipes.map { _ in DispatchSemaphore(value: 0) }
+        for (index, pipe) in pipes.enumerated() {
+            let done = drained[index]
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    done.signal()
+                } else {
+                    lock.withLock {
+                        let room = max(0, maxOutputBytes - buffers[index].count)
+                        if room > 0 { buffers[index].append(chunk.prefix(room)) }
                     }
                 }
-                if overflow {
-                    handle.readabilityHandler = nil
-                    signalEOF()
-                }
+            }
+        }
+        defer {
+            for pipe in pipes {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
             }
         }
 
         let exited = DispatchSemaphore(value: 0)
         let deadline = DispatchTime.now() + timeout
-        var childPid: pid_t = 0
-        process.terminationHandler = { _ in
-            ActiveChildProcesses.unregister(childPid)
-            exited.signal()
-        }
-        do {
-            try process.run()
-        } catch {
-            readHandle.readabilityHandler = nil
-            try? readHandle.close()
-            try? output.fileHandleForWriting.close()
-            return nil
-        }
-        childPid = process.processIdentifier
-        ActiveChildProcesses.register(childPid)
-        // Close parent's write end so EOF fires immediately when child closes stdout.
-        try? output.fileHandleForWriting.close()
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch { return nil }
+        let pid = process.processIdentifier
+        let group = getpgid(pid) == pid ? -pid : nil
+        ActiveChildProcesses.register(pid)
+        for pipe in pipes { try? pipe.fileHandleForWriting.close() }
 
-        defer {
-            readHandle.readabilityHandler = nil
-            try? readHandle.close()
-        }
-
-        if exited.wait(timeout: deadline) == .timedOut {
-            process.terminate()
-            let pid = childPid
+        guard exited.wait(timeout: deadline) == .success else {
+            if let group { kill(group, SIGTERM) } else if process.isRunning { process.terminate() }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.75) {
-                if process.isRunning { kill(pid, SIGKILL) }
+                if let group { kill(group, SIGKILL) } else if process.isRunning { kill(pid, SIGKILL) }
                 ActiveChildProcesses.unregister(pid)
             }
             return nil
         }
-
-        // Wait briefly (up to remaining deadline, max 1s) for pipe EOF so a lingering grandchild cannot hang forever.
-        let eofDeadline = min(deadline, DispatchTime.now() + 1.0)
-        _ = eof.wait(timeout: eofDeadline)
-        return (process.terminationStatus, lock.withLock { data })
+        ActiveChildProcesses.unregister(pid)
+        // After exit, wait for every pipe to reach EOF so the output is complete. A background
+        // child that inherited a pipe can hold it open; then keep what was written by exit.
+        // Callers parse that strictly, so a cut-off answer still reads as unconfirmed.
+        let grace = min(deadline, .now() + 2)
+        for done in drained { _ = done.wait(timeout: grace) }
+        return lock.withLock {
+            Output(status: process.terminationStatus, stdout: buffers[0], stderr: stderr == nil ? Data() : buffers[1])
+        }
     }
 }

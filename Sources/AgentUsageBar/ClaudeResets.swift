@@ -389,11 +389,11 @@ enum ClaudeResets {
     /// Claude Code's own access token, held in memory for one request.
     fileprivate static func accessToken() -> String? {
         let security = URL(fileURLWithPath: "/usr/bin/security")
-        guard let (status, output) = Shell.run(security, ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        guard let result = Shell.run(security, ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
                                                environment: ["PATH": "/usr/bin:/bin"],
                                                in: URL(fileURLWithPath: "/"), timeout: 30),
-              status == 0,
-              let json = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any],
+              result.status == 0,
+              let json = (try? JSONSerialization.jsonObject(with: result.stdout)) as? [String: Any],
               let oauth = json["claudeAiOauth"] as? [String: Any],
               let token = oauth["accessToken"] as? String, !token.isEmpty else { return nil }
         // An expired token would only fail; Claude Code renews it on its next run.

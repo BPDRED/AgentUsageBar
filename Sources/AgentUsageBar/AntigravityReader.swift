@@ -38,36 +38,26 @@ enum AntigravityReader {
 
     static func read(home: String = NSHomeDirectory(), sandboxHome: String? = nil,
                      forceMetadata: Bool = false) async -> ProviderReport {
-        guard FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
-                || FileManager.default.fileExists(atPath: home + "/.gemini/antigravity") else {
-            return .failed(.antigravity, "Antigravity isn't installed.")
-        }
-        // First choice: the Antigravity CLI, which works with the app closed.
-        var cliProblem: String?
+        var cliReport = ProviderReport(provider: .antigravity, problem: "Install the Antigravity CLI (agy), or open Antigravity.",
+                                       cliConnection: .missing)
         if let agy = cliExecutable(home: home, forceRescan: forceMetadata) {
-            switch await runBlocking({ readCLI(agy, home: home, sandboxHome: sandboxHome) }) {
-            case .success(var report):
-                if sandboxHome == nil { report.plan = await currentPlan(home: home, force: forceMetadata) }
-                return report
-            case .failure(let problem): cliProblem = problem
+            cliReport = await runBlocking { readCLI(agy, home: home, sandboxHome: sandboxHome) }
+            if cliReport.problem == nil {
+                if sandboxHome == nil { cliReport.plan = await currentPlan(home: home, force: forceMetadata) }
+                return cliReport
             }
         }
-        if sandboxHome != nil {
-            return .failed(.antigravity, cliProblem ?? "Sign in to this Antigravity CLI account.")
-        }
+        if sandboxHome != nil { return cliReport }
         let live = hubs(home: home)
-        guard !live.isEmpty else {
-            return .failed(.antigravity, cliProblem
-                ?? "Install the Antigravity CLI (agy) to read quota with the app closed, or open Antigravity.")
-        }
-        var lastProblem = "Antigravity didn't answer."
         for hub in live {
-            switch await status(hub) {
-            case .success(let json): return report(json)
-            case .failure(let problem): lastProblem = problem
+            if case .success(let json) = await status(hub) {
+                var fallback = report(json)
+                fallback.cliConnection = cliReport.cliConnection
+                fallback.autoStartProblem = cliReport.problem
+                return fallback
             }
         }
-        return .failed(.antigravity, lastProblem)
+        return cliReport
     }
 
 

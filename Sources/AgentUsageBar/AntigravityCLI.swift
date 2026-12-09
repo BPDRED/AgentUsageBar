@@ -16,35 +16,37 @@ extension AntigravityReader {
         }
     }
 
-    static func readCLI(_ agy: URL, home: String, sandboxHome: String? = nil) -> Result<ProviderReport, String> {
+    static func readCLI(_ agy: URL, home: String, sandboxHome: String? = nil) -> ProviderReport {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [agy.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin",
                        env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"].joined(separator: ":")
         if let sandboxHome { env["HOME"] = sandboxHome }
         // Only invoke non-interactive `agy usage --json` (never fall back to `-p /usage`,
         // because print mode triggers an interactive browser OAuth flow when offline).
-        guard let output = runOnce(agy, arguments: ["usage", "--json"], environment: env, timeout: cliTimeout) else {
-            return .failure("The Antigravity CLI didn't answer in time.")
+        guard let output = Shell.run(agy, ["usage", "--json"], environment: env,
+                                     in: URL(fileURLWithPath: "/"), timeout: cliTimeout, includeStderr: true) else {
+            return .failed(.antigravity, "The Antigravity CLI didn't answer in time.")
         }
-        // The CLI may log lines before the JSON result; take the last object.
-        let lines = output.split(separator: 0x0A).reversed()
-        guard let json = lines.lazy.compactMap({ (try? JSONSerialization.jsonObject(with: Data($0))) as? [String: Any] }).first else {
-            let text = String(decoding: output.prefix(300), as: UTF8.self).lowercased()
-            if text.contains("login") || text.contains("sign in") || text.contains("auth") {
-                return .failure("Sign in to the Antigravity CLI (run `agy`).")
-            }
-            return .failure("The Antigravity CLI answered in an unknown format.")
+        return usageReport(output)
+    }
+
+    static let signedOut = "Antigravity CLI is signed out. Run agy to reconnect."
+
+    static func usageReport(_ output: Shell.Output) -> ProviderReport {
+        let json = CLIDiagnostic.object(output.stdout)
+        if output.status == 0, json?["status"] as? String == "SUCCESS",
+           let data = (json?["command"] as? [String: Any])?["data"] as? [String: Any],
+           let groups = data["groups"] as? [[String: Any]] {
+            return report(groups: groups)
         }
-        guard json["status"] as? String == "SUCCESS",
-              let data = (json["command"] as? [String: Any])?["data"] as? [String: Any],
-              let groups = data["groups"] as? [[String: Any]] else {
-            return .failure("The Antigravity CLI couldn't read usage (\(json["status"] as? String ?? "no status")).")
+        if CLIDiagnostic.requiresSignIn(output.stdout) || CLIDiagnostic.requiresSignIn(output.stderr) {
+            return ProviderReport(provider: .antigravity, problem: signedOut, cliConnection: .signedOut)
         }
-        return .success(report(groups: groups))
+        return .failed(.antigravity, "The Antigravity CLI couldn't read usage.")
     }
 
     static func report(groups: [[String: Any]], now: Date = Date()) -> ProviderReport {
-        var report = ProviderReport(provider: .antigravity, source: "Antigravity CLI (live)")
+        var report = ProviderReport(provider: .antigravity, source: "Antigravity CLI (live)", cliConnection: .connected, observedAt: now)
         for group in groups {
             let name = shortGroupName(group["name"] as? String ?? "Models")
             let buckets = (group["buckets"] as? [[String: Any]] ?? [])
@@ -77,16 +79,4 @@ extension AntigravityReader {
         return short.isEmpty ? name : short
     }
 
-    /// Runs a command to completion and returns its stdout, or nil on timeout.
-    static func runOnce(_ executable: URL, arguments: [String], environment: [String: String],
-                        timeout: TimeInterval) -> Data? {
-        guard let (_, data) = Shell.run(
-            executable,
-            arguments,
-            environment: environment,
-            in: URL(fileURLWithPath: "/", isDirectory: true),
-            timeout: timeout
-        ) else { return nil }
-        return data
-    }
 }

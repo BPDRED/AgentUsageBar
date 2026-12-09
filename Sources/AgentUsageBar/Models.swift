@@ -87,6 +87,10 @@ struct UsageWindow: Identifiable, Hashable, Sendable {
     var isDisabled = false
 }
 
+enum CLIConnection: Equatable, Sendable {
+    case unknown, connected, signedOut, missing
+}
+
 struct ProviderReport: Identifiable, Sendable {
     let provider: Provider
     var id: String { provider.rawValue }
@@ -96,6 +100,8 @@ struct ProviderReport: Identifiable, Sendable {
     var notes: [String] = []
     var bankedResets: [BankedReset] = []
     var problem: String?
+    var autoStartProblem: String?
+    var cliConnection: CLIConnection = .unknown
     var observedAt = Date()
     /// When the paid plan runs out or renews, if the provider says so.
     var subscriptionExpiresAt: Date? = nil
@@ -149,6 +155,37 @@ struct ProviderReport: Identifiable, Sendable {
 
     func weeklyWindow(showAgyThirdParty _: Bool) -> UsageWindow? {
         weeklyWindow
+    }
+
+    /// When a used-up weekly limit that also gates `session` comes back, or nil if none does.
+    /// Starting a session then would only bill paid extra usage (Claude) or fail.
+    /// Antigravity groups have separate pools, so only the session's own group counts.
+    func exhaustedWeeklyReset(for session: UsageWindow, now: Date) -> Date? {
+        windows.compactMap { window -> Date? in
+            guard !window.isSession, !window.isDisabled, window.usedPercent >= 100,
+                  let reset = window.resetsAt, reset > now else { return nil }
+            switch provider {
+            case .claude: return window.id == "claude.seven_day" ? reset : nil
+            case .codex: return reset
+            case .antigravity: return Self.modelGroup(window) == Self.modelGroup(session) ? reset : nil
+            }
+        }.max()
+    }
+
+    /// "Gemini · Weekly" → "Gemini". Antigravity names each window after its model group.
+    static func modelGroup(_ window: UsageWindow) -> String {
+        window.title.components(separatedBy: " · ").first ?? window.title
+    }
+
+    /// The window Priority leads with and its label: the weekly limit, or the session
+    /// (named as such) when no weekly limit was read.
+    var priorityHeadline: (window: UsageWindow, title: String)? {
+        if let weekly = weeklyWindow {
+            let isWeekly = (weekly.id + " " + weekly.title).lowercased().contains("week") || weekly.id.contains("seven")
+            return (weekly, isWeekly ? "Weekly" : weekly.title)
+        }
+        guard let session = sessionWindow else { return nil }
+        return (session, session.isSession ? "Session" : session.title)
     }
 
     func urgentBankedReset(now: Date = Date()) -> BankedReset? {
